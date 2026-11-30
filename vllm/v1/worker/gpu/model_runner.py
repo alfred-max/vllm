@@ -23,7 +23,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -203,6 +203,9 @@ from vllm.v1.worker.utils import (
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
+if TYPE_CHECKING:
+    from vllm.v1.spec_decode.ddtree.payload import DDTreeDraftPayload
+
 logger = init_logger(__name__)
 
 
@@ -329,6 +332,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
+        # One-shot observability for the DDTree round trip.
+        self._ddtree_received_reported = False
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -1516,6 +1521,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        # The scheduler only forwards a tree for a row it scheduled exactly, so
+        # this is the other end of the propose -> scheduler -> runner round trip.
+        ddtree_payloads = getattr(
+            scheduler_output, "scheduled_ddtree_payloads", None
+        )
+        if ddtree_payloads and not self._ddtree_received_reported:
+            self._ddtree_received_reported = True
+            self._report_first_ddtree_payload(ddtree_payloads)
         num_draft_tokens_per_req = None
         if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
             # No draft token scheduled (common case).
@@ -2495,8 +2508,69 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified
 
+    def _report_first_ddtree_payload(
+        self, payloads: dict[str, "DDTreeDraftPayload"]
+    ) -> None:
+        """One-shot check that a tree reached the step that will verify it.
+
+        The scheduler can only match the row width, so this is where the
+        authoritative value check happens: the runner knows the real draft ids
+        it is about to feed the target. Reporting a mismatch here is much
+        cheaper than debugging wrong acceptance counts later.
+        """
+
+        req_id, payload = next(iter(payloads.items()))
+        req_index = self.req_states.req_id_to_index.get(req_id)
+        matches_row = None
+        if req_index is not None:
+            row = self.req_states.draft_tokens[req_index]
+            width = len(payload.flat_draft_token_ids)
+            if width <= row.shape[0]:
+                matches_row = (
+                    tuple(int(token) for token in row[:width].tolist())
+                    == payload.flat_draft_token_ids
+                )
+        if matches_row is None:
+            verdict = "cannot be checked against"
+        elif matches_row:
+            verdict = "matches"
+        else:
+            verdict = "does NOT match"
+        logger.info(
+            "DDTree payload reached the runner for %d request(s); first has %d "
+            "node(s), flat=%s, and its flat chain %s the row this step verifies.",
+            len(payloads),
+            payload.num_tree_nodes,
+            payload.is_flat_chain(),
+            verdict,
+        )
+
+    def take_ddtree_payloads(self) -> dict[str, "DDTreeDraftPayload"]:
+        """This step's DDTree payloads by request id, if the drafter made any.
+
+        A drafter that verifies a tree publishes payloads out of band, since a
+        tree is not expressible in the flat draft-token tensor. Only speculators
+        that implement the hook produce them.
+        """
+
+        speculator = self.speculator
+        if speculator is None:
+            return {}
+        take = getattr(speculator, "take_ddtree_payloads", None)
+        if take is None:
+            return {}
+        return take()
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
-        return self.draft_tokens_handler.get_draft_tokens()
+        draft_token_ids = self.draft_tokens_handler.get_draft_tokens()
+        if draft_token_ids is None:
+            return None
+        # Attach the tree payloads that describe these same drafts, so the
+        # scheduler can decide per request whether the row is tree-backed.
+        payloads = self.take_ddtree_payloads()
+        if payloads:
+            draft_token_ids.ddtree_payloads = payloads
+        return draft_token_ids
 
     @torch.inference_mode()
     @step_eplb_after()

@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -89,6 +89,9 @@ from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
+
+if TYPE_CHECKING:
+    from vllm.v1.spec_decode.ddtree.payload import DDTreeDraftPayload
 
 logger = init_logger(__name__)
 
@@ -326,6 +329,15 @@ class Scheduler(SchedulerInterface):
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
+        # DDTree payloads waiting for the step that schedules their row, by
+        # request id. A payload describes one specific draft row, so it is
+        # dropped unless that exact row is scheduled (see
+        # `_take_matching_ddtree_payload`).
+        self._ddtree_payloads: dict[str, "DDTreeDraftPayload"] = {}
+        # One-shot observability, so a run can tell "the tree survived the
+        # scheduler" from "it was silently dropped".
+        self._ddtree_scheduled_reported = False
+        self._ddtree_dropped_reported = False
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
         # after a prefix hit by recomputing its trailing tokens. One window
         # for all such groups, so the rewind matches every group's allocation.
@@ -739,6 +751,8 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        # DDTree payloads whose tree is verified by this step's row.
+        scheduled_ddtree_payloads: dict[str, "DDTreeDraftPayload"] = {}
         # Whether a request scheduled this step can use the drafts proposed after
         # it. Stays set if that request is preempted later in the step.
         drafts_needed = not self.can_skip_drafts
@@ -940,6 +954,7 @@ class Scheduler(SchedulerInterface):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            self._ddtree_payloads.pop(preempted_req_id, None)
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(
                                 preempted_req_id, None
                             )
@@ -1008,6 +1023,26 @@ class Scheduler(SchedulerInterface):
                     if len(spec_token_ids) > num_scheduled_spec_tokens:
                         spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
                     scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
+                    # Hand the runner the tree for exactly this row, if one was
+                    # read ahead for it. Truncation above already invalidates a
+                    # tree that no longer covers the row.
+                    payload = self._take_matching_ddtree_payload(
+                        request.request_id, spec_token_ids
+                    )
+                    if payload is not None:
+                        scheduled_ddtree_payloads[request.request_id] = payload
+                        if not self._ddtree_scheduled_reported:
+                            self._ddtree_scheduled_reported = True
+                            logger.info(
+                                "DDTree payload scheduled: %d node(s), flat=%s, "
+                                "matching a %d-token row.",
+                                payload.num_tree_nodes,
+                                payload.is_flat_chain(),
+                                len(spec_token_ids),
+                            )
+                else:
+                    # No row is verified this step, so no tree can be either.
+                    self._ddtree_payloads.pop(request.request_id, None)
 
                 # New spec tokens will be set in `update_draft_token_ids` before the
                 # next step when applicable.
@@ -1761,6 +1796,7 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens=num_scheduled_tokens,
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            scheduled_ddtree_payloads=scheduled_ddtree_payloads or None,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
             iteration_details=iteration_details,
             preempted_req_ids=self.reset_preempted_req_ids,
@@ -3046,7 +3082,52 @@ class Scheduler(SchedulerInterface):
         if self.ec_connector is not None:
             self.ec_connector.update_state_after_free(request, input_id)
 
+    @staticmethod
+    def _ddtree_payload_matches(
+        payload: "DDTreeDraftPayload", spec_token_ids: list[int]
+    ) -> bool:
+        """Whether a payload can describe the scheduled spec row.
+
+        The scheduler's row carries real draft ids only for a structured-output
+        batch; otherwise it is a width placeholder of ``-1``, because the runner
+        keeps the real row in its own request state (that is what
+        `combine_sampled_and_draft_tokens` reads). So the width is the only
+        contract the scheduler can enforce, and the runner re-checks the values
+        against the row it will actually verify.
+        """
+
+        flat = payload.flat_draft_token_ids
+        if len(flat) != len(spec_token_ids):
+            return False
+        if any(token != -1 for token in spec_token_ids):
+            return flat == tuple(spec_token_ids)
+        return True
+
+    def _take_matching_ddtree_payload(
+        self, req_id: str, spec_token_ids: list[int]
+    ) -> "DDTreeDraftPayload | None":
+        """Consume ``req_id``'s payload, keeping it only if the row matches.
+
+        Payloads are one-shot: a tree describes one scheduled row, so it is
+        consumed either way and never reused against different drafts.
+        """
+
+        payload = self._ddtree_payloads.pop(req_id, None)
+        if payload is None:
+            return None
+        if self._ddtree_payload_matches(payload, spec_token_ids):
+            return payload
+        if not self._ddtree_dropped_reported:
+            self._ddtree_dropped_reported = True
+            logger.info(
+                "DDTree payload dropped: it covers %d draft token(s) but the "
+                "scheduled row has %d, so the tree no longer describes it.",
+                len(payload.flat_draft_token_ids),
+                len(spec_token_ids),
+            )
+        return None
     def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
+        payloads = draft_token_ids.ddtree_payloads or {}
         for req_id, spec_token_ids in zip(
             draft_token_ids.req_ids,
             draft_token_ids.draft_token_ids,
@@ -3054,18 +3135,30 @@ class Scheduler(SchedulerInterface):
             request = self.requests.get(req_id)
             if request is None or request.is_finished():
                 # The request may have been finished. Skip.
+                self._ddtree_payloads.pop(req_id, None)
                 continue
 
             if request.is_prefill_chunk:
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
+                # A prefill chunk verifies no tree row, so any pending tree
+                # belongs to a draft that is no longer scheduled.
+                self._ddtree_payloads.pop(req_id, None)
                 continue
 
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
                 request, spec_token_ids
             )
+            # Keep the tree only while it still describes the kept row.
+            payload = payloads.get(req_id)
+            if payload is not None and self._ddtree_payload_matches(
+                payload, request.spec_token_ids
+            ):
+                self._ddtree_payloads[req_id] = payload
+            else:
+                self._ddtree_payloads.pop(req_id, None)
 
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
@@ -3093,6 +3186,19 @@ class Scheduler(SchedulerInterface):
             spec_token_ids.extend([-1] * (orig_num_spec_tokens - len(spec_token_ids)))
 
             sched_spec_tokens[req_id] = spec_token_ids
+
+            # A tree read ahead for this same step describes the row that was
+            # just written. Here the row holds real draft ids (any padding is
+            # explicit -1), so require an exact match rather than a width match.
+            payload = (draft_token_ids.ddtree_payloads or {}).get(req_id)
+            if payload is not None and payload.flat_draft_token_ids == tuple(
+                spec_token_ids
+            ):
+                if scheduler_output.scheduled_ddtree_payloads is None:
+                    scheduler_output.scheduled_ddtree_payloads = {}
+                scheduler_output.scheduled_ddtree_payloads[req_id] = payload
+            elif scheduler_output.scheduled_ddtree_payloads is not None:
+                scheduler_output.scheduled_ddtree_payloads.pop(req_id, None)
 
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""

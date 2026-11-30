@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING
 
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.worker.gpu.spec_decode.eagle.config import wrap_eagle_hf_config
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     DraftModelSpeculatorConfig,
@@ -9,6 +10,15 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, SpeculativeConfig
+
+
+def _declared_config_class(spec: "SpeculativeConfig") -> type | None:
+    """The `SpeculatorConfig` the draft model declares for itself, if any."""
+    draft = spec.draft_model_config
+    if draft is None:
+        return None
+    qualname = draft.speculator_config_class
+    return resolve_obj_by_qualname(qualname) if qualname is not None else None
 
 
 class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
@@ -126,6 +136,18 @@ class DFlashDDTreeSpeculatorConfig(DFlashSpeculatorConfig):
 
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
+        declared_cls = _declared_config_class(spec)
+        if (
+            declared_cls is not None
+            and cls.accepts_declared_config(spec, declared_cls)
+        ):
+            # The checkpoint already ships its own draft architecture, which is
+            # registered. Let its own config adapt it and leave the arch alone:
+            # wrapping it as "dflash" rewrites the architecture to one that is
+            # not registered (e.g. "DFlashQwen3DSparkModel"). DDTree only
+            # changes the speculator class, not the architecture.
+            declared_cls.adapt_draft_model_config(spec)
+            return
         # The draft checkpoint is a plain DFlash model. Wrapping it as
         # "dflash_ddtree" would break downstream code that switches on the
         # draft's method, so adapt it as the DFlash model it actually is.

@@ -259,6 +259,20 @@ confidence head, and no pruned draft vocabulary. DDTree itself stays free of
 DSpark drafting logic -- the guard is a checkpoint-compatibility predicate in the
 DDTree config, not a second drafting path.
 
+Such a checkpoint also ships a **registered** draft architecture
+(`Qwen3DSparkModel`). `adapt_draft_model_config` must therefore delegate to the
+declared config instead of wrapping the HF config as `"dflash"`: the EAGLE wrap
+rewrites `architectures`, producing `DFlashQwen3DSparkModel`, which is not
+registered, and startup fails with "Model architectures ... are not supported".
+This mirrors what `DSparkSpeculatorConfig` itself does -- it only rewrites the
+architecture for a checkpoint that is *not* self-contained (the DeepSeek-V4 case,
+where `speculator_config_class` is `None`).
+
+One known gap this leaves: when a draft declares no speculator config at all,
+`_resolve_checkpoint_config_class` has nothing to check against, so any `method`
+passes. That is pre-existing behavior, not something this port changes.
+
+
 Consequence for benchmarking: that checkpoint's `method="dspark"` baseline runs a
 different speculator class, so it is not a clean control for DDTree. The clean
 control is `method="dflash"` on the same checkpoint; `dflash_ddtree` must match
@@ -349,6 +363,109 @@ second step):
   hybrid models.
 - No non-greedy (rejection-sampling) tree verification; the ported verifier is
   greedy.
+
+## Stage 2: verifier side
+
+### Payload plumbing (done)
+
+A payload travels ``propose -> DraftTokenIds -> scheduler -> SchedulerOutput``:
+
+* `DraftTokenIds.ddtree_payloads` carries it out of the worker.
+* `ModelRunner.take_ddtree_payloads()` reads it off the speculator, and
+  `take_draft_token_ids()` attaches it, so the existing worker call site needs
+  no change.
+* `Scheduler._ddtree_payloads` holds it per request. It is dropped on finish,
+  prefill chunk, preemption, and whenever the row it describes is trimmed.
+* `SchedulerOutput.scheduled_ddtree_payloads` forwards it for the step whose row
+  it describes. Consumption is one-shot: the payload is popped either way, so it
+  can never be applied to a different draft.
+
+**The scheduler's row is not authoritative.** In the normal path
+`set_draft_tokens` records only the draft *width* when the batch has no
+structured-output requests, and `get_draft_tokens` then returns
+``[-1] * width``. The real draft ids live in `req_states.draft_tokens` on the
+runner, which is what `combine_sampled_and_draft_tokens` reads. So:
+
+* the scheduler matches on **width** (and on exact tokens when the row does hold
+  real ids, i.e. the structured-output and `update_draft_token_ids_in_output`
+  paths);
+* the **runner** owns the authoritative value check, because only it can compare
+  the tree against the row it is about to verify. That check belongs where the
+  tree rows are built.
+
+Getting this backwards is a silent failure: an exact-token match in the
+scheduler would simply never fire, payloads would always be dropped, and the run
+would look correct.
+
+Note what the check does and does not prove. `flat_draft_token_ids` is the flat
+chain the drafter also scheduled, so a match means "this tree was built for this
+row". It does **not** mean the row already carries the tree's node tokens: for a
+branched tree they differ, and feeding them is the row-wiring step's job. Until
+that step lands, a forwarded payload changes nothing.
+
+### What is implemented
+
+Two torch-free modules carry the verifier-side index arithmetic:
+
+**`ddtree/tree_rows.py`** turns payloads into verifier rows. Per request the
+layout is ``1 + num_tree_nodes`` rows: row 0 carries the last committed token
+(the anchor, whose logits verify the root's children), and row ``1 + i`` carries
+payload node ``i``. Positions are depth based, so siblings share a position and
+an ancestor-only mask is sufficient. Requests without a payload are laid out as a
+linear chain, so a mixed batch needs no special case. `visibility_pairs` gives the
+``(query_row, key_row)`` pairs a tree mask must allow; `ancestor_rows` gives one
+row's in-batch ancestors.
+
+**`ddtree/compact.py`** turns an accepted path into KV copies.
+`validate_accepted_path` rejects anything that is not a contiguous downward path,
+which catches a verifier/payload disagreement before any copy. `compaction_pairs`
+maps each accepted node's tree row slot to the slot of its committed position.
+Committing positions are dense (``anchor_position + depth``), which is why
+compaction is needed at all: the verifier wrote nodes at depth-based positions
+and left rejected branches' KV in place.
+
+Both are pure Python, so they are unit tested without torch
+(`tests/v1/spec_decode/test_ddtree_tree_rows.py`).
+
+### The structural blocker for wiring them in
+
+Stage 2 cannot be completed inside the runner alone. The scheduler decides both
+the number of speculative rows per request and the token ids those rows carry,
+and it passes them back through `SchedulerOutput.scheduled_spec_decode_tokens`.
+A tree verifier needs:
+
+1. ``budget`` rows per request rather than ``num_speculative_tokens`` (they
+   coincide only when the tree is budget-limited to the chain length), and
+2. the rows to carry **tree node tokens**, not the flat chain tokens.
+
+So a request verified as a tree must have had its rows allocated as tree rows.
+This is exactly why the reference fork changes `DraftTokenIds` (outputs),
+`scheduler.py`, and `SchedulerOutput`: the payload has to travel
+propose -> worker -> scheduler -> runner, and the scheduler has to schedule the
+tree's nodes.
+
+### Remaining work, in order
+
+1. **Payload plumbing** (`vllm/v1/outputs.py` `DraftTokenIds`, `gpu_worker.py`,
+   `vllm/v1/core/sched/scheduler.py`, `vllm/v1/core/sched/output.py`) -- done,
+   see "Payload plumbing" below.
+2. **Scheduler row budget**: schedule ``max(num_speculative_tokens, ddtree_budget)``
+   spec rows for DDTree requests, and hand the runner the tree's node tokens.
+3. **Tree attention** (the hard part): none of this tree's backends express an
+   ancestor-only mask. `make_prefill_tree_attention_mask` is the eager oracle and
+   `visibility_pairs`/`ancestor_rows` describe the mask set a real backend must
+   implement. Either a backend that accepts a per-row mask (flex attention with a
+   block mask is the closest) or a small Triton correction kernel, which is what
+   the reference fork did for Flash-V100.
+4. **Row wiring in `model_runner.py`**: build the plan where
+   `scheduler_output.scheduled_spec_decode_tokens` is read, override `positions`
+   per row, attach parent rows to the attention metadata.
+5. **Tree-aware sampling**: the existing rejection sampler assumes a chain.
+   `verify.py`'s greedy walk (or a stochastic walk) must produce the accepted
+   path, which becomes `DDTreeAcceptance` for compaction.
+6. **Compaction hook**: after sampling, apply `compaction_pairs` before the next
+   step reads the cache.
+
 
 ## Validation performed
 

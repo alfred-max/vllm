@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
     from vllm.v1.request import Request
+    from vllm.v1.spec_decode.ddtree.payload import DDTreeDraftPayload
 else:
     AuxOutputConnectorMetadata = object
     ECConnectorMetadata = object
@@ -277,6 +278,12 @@ class SchedulerOutput:
     encoder_input_updates: dict[str, dict[int, "MultiModalKwargsItem | None"]] = field(
         default_factory=dict
     )
+
+    # req_id -> DDTree draft payload. Only set for a request whose scheduled
+    # `scheduled_spec_decode_tokens` row is exactly the payload's flat chain, so
+    # the runner can verify the tree instead of the chain. None when the step
+    # has no tree-backed request.
+    scheduled_ddtree_payloads: dict[str, "DDTreeDraftPayload"] | None = None
 
     # Optional scheduling-time snapshot, before worker-side token adjustments.
     iteration_details: IterationDetails | None = None
