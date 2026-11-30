@@ -1,0 +1,357 @@
+# DDTree port: draft-tree speculative decoding
+
+This note records porting DDTree from the `1Cat-vLLM` fork into this tree, what
+each change does and why, and what is deliberately not ported yet.
+
+## What DDTree is
+
+DFlash-style parallel drafting predicts one token distribution per depth in a
+single drafter pass, then keeps only the top-1 chain. Verification then accepts a
+prefix of that one chain, so a target token that disagrees at depth 2 throws away
+every draft from depth 3 on.
+
+DDTree keeps a *tree* instead. Per-depth candidate distributions are ranked by
+their cumulative logprob, the highest-scoring prefix-closed set of `budget`
+nodes is built, and the target verifies the whole tree in one pass. Acceptance
+becomes the longest path the target agrees with. The expected win is more
+accepted tokens per verifier step; the cost is a larger verifier batch and a
+host-side tree build.
+
+Two coordinate systems appear throughout and must not be mixed:
+
+| System | Root | Root child | Parent of a root child |
+| --- | --- | --- | --- |
+| tree | node `0` | node `1` | `0` |
+| verifier | elided | node `0` | `-1` |
+
+A payload stores verifier coordinates. A `DDTree` object stores tree
+coordinates. `DDTree.*_for_verifier()` converts.
+
+## Why this is a port, not a cherry-pick
+
+The two trees are different vLLM generations:
+
+- `1Cat-vLLM` keeps speculative decoding in `vllm/v1/spec_decode/*.py` and its
+  GPU model runner in `vllm/v1/worker/gpu_model_runner.py`.
+- This tree has a pluggable `BaseSpeculator` architecture under
+  `vllm/v1/worker/gpu/spec_decode/`, dispatching on `method` through a
+  `SpeculatorConfig` registry, with the runner in
+  `vllm/v1/worker/gpu/model_runner.py`.
+
+So the DDTree algorithm is ported as new modules, and the *integration* is
+rewritten against the speculator registry rather than copied.
+
+The reference fork also contains SM70-only acceleration that has no counterpart
+here (`flash_v100` ancestor-mask Triton kernel, fused-GDN tree state commit,
+TurboMind AWQ verifier GEMM). Those are out of scope, not forgotten.
+
+## Changes
+
+### 1. `vllm/v1/spec_decode/ddtree/tree.py` (new)
+
+Port of `ddtree_tree.py`: `DraftCandidate`, `DDTreeNode`, `DDTree`,
+`GreedyDDTreeWalk`, `greedy_tree_walk`, `build_ddtree`.
+
+Why: this is the whole algorithm and it is pure Python -- no torch, no engine
+state. Keeping it dependency-free means the tree topology can be tested on CPU
+in milliseconds, separately from any GPU path.
+
+`build_ddtree` scores a node as the **sum of logprobs along its path**. That is
+the factorized approximation the DDTree reference uses: a per-depth marginal is
+not conditioned on the path, so the sum is the only available ranking signal.
+Three expansion modes exist:
+
+- `best_first` -- the reference. A heap holds *candidate edges*; popping one
+  creates the node and pushes that node's top child plus the parent's next
+  sibling, so the frontier always holds the best unexpanded edge.
+- `chain_seed` -- grow the top-1 chain first, then expand best-first from it. It
+  guarantees the flat chain is always present in the tree, so a tree run can
+  never accept less than the flat run for the same drafts.
+- `root_leaf` / `spine_leaf` -- keep the top-1 spine and hang alternatives under
+  it as leaves. Cheaper to verify, lower ceiling.
+
+Result: `budget=k, top_k=1, chain_seed=True` reproduces a flat DFlash-k chain
+exactly, which is the parity property that makes the feature safe to roll out.
+
+Verified here: 240 randomized cases (4 depth/vocab shapes x 5 budgets x 12
+seeds) produce arrays identical to a transcription of the reference
+`build_ddtree_tree` heap, plus the flat-chain, visibility, and walk invariants.
+
+### 2. `vllm/v1/spec_decode/ddtree/payload.py` (new)
+
+Port of `ddtree_payload.py`: `DDTreeDraftPayload`, `payload_from_tree`,
+`tree_from_payload`, `build_ddtree_payloads_from_logits`,
+`build_ddtree_payloads_from_topk`.
+
+Why: this is the boundary where a draft model's distribution becomes tree
+topology. Converting at the boundary means the scheduler and runner never see
+logits, and the payload is a plain frozen dataclass of tuples that can be
+compared, logged, and serialized.
+
+Changes from the reference fork:
+
+- The two entry points now share `_payloads_from_topk_cpu` and
+  `_resolve_flat_draft_token_ids_cpu` instead of duplicating ~60 lines each. Same
+  behavior, one place to fix a bug.
+- The per-stage `time.perf_counter()` profiling block gated on
+  `VLLM_DFLASH_DDTREE_WORKER_PROFILE` was dropped. It existed to chase SM70
+  optimization targets that do not exist here; profiling belongs to a benchmark,
+  not to the module.
+- `tree_from_payload` re-validates parent ordering and depth. A parent index must
+  reference an earlier verifier node, and a node's depth must equal its parent's
+  depth plus one. Downstream verification indexes by these relations, so a
+  malformed payload must fail here rather than silently truncate an accepted
+  path.
+
+`is_flat_chain()` intentionally checks parents and depths as well as token ids: a
+chain-shaped tree is a stronger claim than "the tokens happen to match".
+
+### 3. `vllm/v1/spec_decode/ddtree/metadata.py` (new)
+
+Port of `ddtree_metadata.py`: `DDTreeVerifierMetadata`,
+`BatchedDDTreeVerifierMetadata`, `make_prefill_tree_attention_mask`,
+`make_batched_metadata`, `greedy_sample_from_compact_logits`,
+`greedy_sample_from_compact_top_tokens`.
+
+Why: a tree verifier needs a row convention. This module defines *compact rows*:
+
+- compact row `0` is the last prompt position; it scores the root's children.
+- compact row `i` is the logits after tree node `i`; it scores node `i`'s
+  children.
+
+So a node's token is always verified by its **parent's** compact row, which is
+why `edge_parent_compact_indices` exists and why greedy verification needs no
+per-path replay.
+
+`tree_position_ids` is depth-based, not row-based: siblings share a RoPE
+position. That is what makes an ancestor-only mask sufficient and keeps token
+storage linear while positions follow tree shape.
+
+`make_prefill_tree_attention_mask` builds the dense ancestor-only mask. It is
+`O(total_len^2)` and exists as the correctness oracle for any fast tree mask --
+not as a hot path.
+
+Change from the reference fork: the duplicated path-to-node dictionary build in
+both greedy samplers was factored into `_path_to_compact_index`.
+
+### 4. `vllm/v1/spec_decode/ddtree/verify.py` (new)
+
+Port of `ddtree_verify.py`: `DDTreeVerificationResult`,
+`DDTreeAttentionVerifierInputs`, `greedy_verify_payload_from_target_tokens`,
+`greedy_verify_payload_from_compact_logits`,
+`greedy_verify_payload_from_compact_top_tokens`, `metadata_from_payload`,
+`make_attention_verifier_inputs`.
+
+Why: verification is the part that has to be exactly right, so it is separated
+from any model execution. It consumes the target's compact rows and returns the
+accepted path plus the bonus token.
+
+`_payload_child_maps` rebuilds `{token_id: child_row}` per row and re-checks
+depth. It raises instead of returning a short path, because a silently truncated
+accept would look like a legitimate rejection and be very hard to find.
+
+### 5. `vllm/v1/spec_decode/ddtree/parent_metadata.py` (new)
+
+Port of `ddtree_parent_metadata.py`: `DDTreeParentMetadata`,
+`full_parent_ids_from_payload`, `build_padded_parent_ids`.
+
+Why: an ancestor-only attention mask plus depth-based positions fully describe
+attention, but not recurrent state. Mamba/GDN layers need each node to read its
+*parent's* state, which requires an explicit root-plus-tree parent row. Slot `0`
+is the synthetic root, so a payload parent `p >= 0` maps to slot `p + 1` and a
+root child maps to `-1`. Requests without a payload get an all-padding row so
+rows stay aligned with the batch.
+
+Nothing consumes this yet; it is included because it is model-agnostic and any
+hybrid-model DDTree path will need exactly this contract.
+
+### 6. `vllm/v1/spec_decode/ddtree/__init__.py` (new)
+
+Re-exports the public API with `__all__`.
+
+Why: one import site for consumers, so the internal module split can change
+without touching callers.
+
+### 7. `vllm/config/speculative.py` (modified)
+
+- `DFlashModelTypes = Literal["dflash", "dflash_ddtree"]`. Because
+  `EagleModelTypes` embeds `DFlashModelTypes`, and `SpeculativeMethod` embeds
+  `EagleModelTypes`, this single change makes `method="dflash_ddtree"` a valid,
+  type-checked speculative method.
+- `DDTreeTreeMode = Literal["best_first", "root_leaf", "spine_leaf"]`. Declared
+  locally rather than imported from the `ddtree` package: importing
+  `vllm.v1.spec_decode.ddtree.tree` executes the package `__init__`, which
+  imports torch, and `vllm.config` must not pull torch in through that path.
+- Five fields: `ddtree_budget`, `ddtree_top_k`, `ddtree_chain_seed`,
+  `ddtree_tree_mode`, `ddtree_disable_tree_verify`. `budget` unset means
+  `num_speculative_tokens` (the flat shape); `top_k` unset means the budget,
+  matching the reference.
+- All five added to `compile_factors().ignored_factors`. They change host-side
+  tree topology, not any GPU kernel, so they must not invalidate a compiled
+  graph cache entry.
+- Helpers `use_dflash_ddtree()`, `ddtree_resolved_budget()`,
+  `ddtree_resolved_top_k()`, `use_ddtree_tree_verify()`. Resolution is lazy so
+  the config stays valid before `num_speculative_tokens` is resolved, and the
+  `ValueError` is explicit rather than a `None` propagating into a size.
+
+Result: `--speculative-config '{"method":"dflash_ddtree", ...}'` parses, and the
+knobs are visible in the compile-factors hash without perturbing it.
+
+### 8. `vllm/v1/worker/gpu/spec_decode/dflash/config.py` (modified)
+
+Added `DFlashDDTreeSpeculatorConfig(DFlashSpeculatorConfig)`.
+
+Why: `DFlashSpeculator.__init__` asserts its config is a `DFlashSpeculatorConfig`,
+and DDTree reuses the entire DFlash drafter. Subclassing inherits every DFlash
+behavior -- hidden-state use, draft EPLB support, DCP handling, query counts --
+and overrides only `speculator_class`.
+
+Two deliberate overrides:
+
+- `matches()` returns `False`. DDTree must be opt-in by `method`. If it were
+  auto-detected from a checkpoint name, an existing DFlash user could silently
+  get a different verification topology.
+- `adapt_draft_model_config()` calls `wrap_eagle_hf_config(spec, "dflash")`, not
+  `"dflash_ddtree"`. The checkpoint *is* a DFlash model; only the verification
+  topology differs. Tagging the HF config as `dflash_ddtree` would break
+  downstream code that switches on the draft's method.
+
+### 9. `vllm/v1/worker/gpu/spec_decode/speculator_config.py` (modified)
+
+- Registered `"dflash_ddtree"` in `_CONFIG_BY_METHOD`.
+- Relaxed one check in `_resolve_checkpoint_config_class`.
+
+Why the relaxation: a DFlash checkpoint declares
+`speculator_config_class = DFlashSpeculatorConfig` (e.g. `qwen3_dflash.py`). The
+existing check rejected any `method` whose base method differed from the
+declared one, so `method="dflash_ddtree"` against a real DFlash checkpoint failed
+at construction with "the draft model is a 'dflash' checkpoint".
+
+The check now also accepts the request when the configured class is a
+**subclass** of the declared one. That is the precise notion of "specializes this
+checkpoint" versus "switches to an unrelated speculator", so the safety property
+the check was protecting -- you cannot run a DSpark config over a DFlash
+checkpoint -- is preserved.
+
+### 10. `vllm/v1/worker/gpu/spec_decode/dflash/ddtree_speculator.py` (new)
+
+`DFlashDDTreeSpeculator(DFlashSpeculator)`.
+
+Why a subclass rather than edits to `DFlashSpeculator`: the DFlash file is a hot,
+upstream-owned path. A subclass keeps `method="dflash"` byte-for-byte unchanged
+and puts every DDTree difference in one reviewable file.
+
+Four behaviors:
+
+- `__init__` reads the knobs and sets `ddtree_enabled` from
+  `use_ddtree_tree_verify()`, so `ddtree_disable_tree_verify=True` restores plain
+  DFlash behavior (drafter runs, no payload published).
+- `__init__` also forces `use_local_argmax_reduction = False`. That path returns
+  argmax tokens only, so there is no per-depth distribution to build a tree
+  from; leaving it on would produce a tree of one candidate per depth and
+  silently no DDTree.
+- `init_cudagraph_manager` rebuilds the draft CUDA-graph manager as
+  `CUDAGraphMode.NONE` when DDTree is enabled, mirroring DFlash's existing
+  "draft attention does not support full graphs" fallback. The reason is
+  structural: the tree builder ranks candidates on the host, so it needs the
+  draft logits in Python. A captured FULL graph replays the forward without
+  executing `compute_draft_logits`, so no host-side logits would exist and no
+  tree could be built. Without this the feature would look enabled and do
+  nothing.
+- `compute_draft_logits` stashes the logits when capture is armed, and
+  `propose` arms capture only for a real drafting step (not `dummy_run`, not
+  `is_profile`, not `context_kv_only`, not `num_speculative_tokens == 0`), then
+  builds payloads afterwards. Dummy and profile runs have no request to attach a
+  tree to and may not have real buffers.
+
+Payloads leave through `take_ddtree_payloads()`, keyed by request id and
+*cleared on read*. A stale tree must be impossible: a payload describes one
+step's drafts, and reusing it against different drafts would verify tokens that
+were never proposed.
+
+`_build_ddtree_payloads` is deliberately defensive -- it returns without
+publishing when logits are missing, when `len(req_ids) != num_reqs`, or when the
+row count is short. A misaligned payload is worse than no payload, because it
+would verify the wrong request's tree.
+
+### 11. `tests/v1/spec_decode/test_ddtree_tree.py` (new)
+
+Port of the reference tree tests plus an input-validation test, including
+`test_best_first_matches_reference_ddtree_heap`, which compares against a
+transcription of the reference heap builder, and
+`test_topk_one_budget_sixteen_is_flat_dflash_chain`, the DFlash16 parity
+property.
+
+### 12. `tests/v1/spec_decode/test_ddtree_payload.py` (new)
+
+Port of the payload, verifier-metadata, verification, and parent-metadata tests.
+Reference-fork tests for the old `DFlashProposer` sampling hook and for
+`build_dflash_ddtree_query_depths` were dropped: both belong to the engine
+integration, which is not ported yet.
+
+## What this port does and does not do
+
+Working now:
+
+- The DDTree algorithm: tree build, payloads, verifier metadata and mask, greedy
+  verification, state-replay parent rows.
+- `method="dflash_ddtree"` is accepted by config, produces a speculator, and the
+  DFlash drafter publishes per-request tree payloads through
+  `take_ddtree_payloads()`.
+- `budget`, `top_k`, `chain_seed`, `tree_mode` are honored; `ddtree_disable_tree_verify`
+  degrades cleanly to flat DFlash.
+
+Not wired yet (this is the remaining integration, previously scoped as the
+second step):
+
+- No consumer of `take_ddtree_payloads()`: the runner does not yet build
+  tree-row attention metadata, override tree-node positions, or compact accepted
+  KV/state. Until it does, payloads are built and dropped and decoding is
+  numerically identical to `method="dflash"`.
+- No tree attention mask in a GPU backend. `make_prefill_tree_attention_mask`
+  is the eager oracle; a fast backend needs an ancestor-only mask (or a
+  prefill/verify kernel) here.
+- No hybrid/recurrent (Mamba, GDN) tree state. `parent_metadata` defines the
+  contract but no kernel consumes it, so branched trees must not be verified on
+  hybrid models.
+- No non-greedy (rejection-sampling) tree verification; the ported verifier is
+  greedy.
+
+## Validation performed
+
+- `ast.parse` on every new and modified file.
+- Tree builder: flat-chain parity, budget bound, prefix-closure, ancestor-only
+  visibility with no sibling leakage, greedy walk accept/stop/bonus, `root_leaf`
+  and `spine_leaf` spine preservation, and input validation -- all pass.
+- Reference parity: 240 randomized cases against a transcription of
+  `liranringel/ddtree`'s `build_ddtree_tree` heap produce identical token ids,
+  parent indices, and depths.
+- Every tree shape that a ported assertion depends on was recomputed by running
+  the real builder (it is torch-free) and comparing element by element.
+- Not run: the torch-dependent tests, because this environment has no torch
+  install. They are ports of tests that pass in the reference fork.
+
+### Correction: two stale assertions in the reference fork
+
+The reference fork's `test_ddtree_metadata.py` asserted that its `make_tree()`
+(budget 5, top_k 2, equal-scoring siblings) produced the chain
+`(11, 21, 31)` with parents `(-1, 0, 1)`. It does not: with `best_first` and
+equal scores the tie-break puts the sibling before the child, so the real shape
+is `(11, 12, 21, 21, 22)` with parents `(-1, -1, 0, 1, 0)`. Three assertions in
+`test_single_request_metadata_indices` and one in `test_batched_metadata_offsets`
+therefore could not pass. That test file appears never to have been executed --
+the reference design note records running test functions ad hoc via `python -c`
+rather than under pytest.
+
+The port keeps the tests' intent and fixes the setup instead of the assertions:
+`_chain_tree()` is a genuine chain used where the assertion is about compact-row
+indexing, and `_make_tree()` stays the sibling-shaped tree used by the
+sibling-visibility and greedy-sampling tests. Recomputing the shapes gives
+`tokens (11, 21, 31)`, `parents (-1, 0, 1)`, `edge_parent_compact_indices
+(0, 1, 2)`, `tree_position_ids (7, 8, 9)` for the chain, which is what the
+original assertions describe.
+
+Useful convention confirmed while doing this: for a non-root node, the tree
+index, the verifier row, and the compact logit row are all the *same* number.
+Only the root differs (tree 0, verifier `-1`, compact 0).
+

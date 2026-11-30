@@ -101,3 +101,33 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
         # The draft pass has num_lookahead_tokens queries for every request.
         num_queries = self.num_lookahead_tokens
         return max_num_batched_tokens // num_queries if num_queries else None
+
+
+class DFlashDDTreeSpeculatorConfig(DFlashSpeculatorConfig):
+    """DFlash drafter that verifies a draft *tree* instead of a flat chain.
+
+    The checkpoint, proposer, and draft forward are unchanged: DDTree only
+    changes which draft tokens are kept for verification and how the target's
+    verdict is turned back into an accepted path. So this inherits every DFlash
+    behavior and overrides only the speculator class.
+    """
+
+    base_method = "dflash_ddtree"
+    speculator_class = (
+        "vllm.v1.worker.gpu.spec_decode.dflash.ddtree_speculator."
+        "DFlashDDTreeSpeculator"
+    )
+
+    @classmethod
+    def matches(cls, spec: "SpeculativeConfig") -> bool:
+        # DDTree is opt-in by `method` only. Auto-detecting it from a checkpoint
+        # name would silently change verification topology for existing users.
+        return False
+
+    @classmethod
+    def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
+        # The draft checkpoint is a plain DFlash model. Wrapping it as
+        # "dflash_ddtree" would break downstream code that switches on the
+        # draft's method, so adapt it as the DFlash model it actually is.
+        wrap_eagle_hf_config(spec, "dflash")
+

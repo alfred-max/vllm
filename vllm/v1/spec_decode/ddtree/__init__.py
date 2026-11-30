@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""DDTree speculative decoding: draft trees, payloads, and verification.
+
+DDTree replaces the flat draft chain of DFlash-style parallel drafting with a
+tree. One drafter forward pass predicts a distribution per depth; instead of
+keeping only the top-1 chain, a prefix-closed tree of the highest-scoring
+candidate paths is verified in a single target forward pass. Acceptance is then
+the longest path the target agrees with, so more draft tokens survive per
+verifier step.
+
+The package is split so that each stage can be tested in isolation:
+
+* `ddtree.tree` -- pure-Python tree builder and greedy walk (no torch).
+* `ddtree.payload` -- turns a draft logits block into per-request payloads.
+* `ddtree.metadata` -- compact verifier row layout and tree attention mask.
+* `ddtree.verify` -- greedy verification of a payload against target rows.
+* `ddtree.parent_metadata` -- root-plus-tree parent rows for state replay.
+"""
+
+from vllm.v1.spec_decode.ddtree.metadata import (
+    BatchedDDTreeVerifierMetadata,
+    DDTreeVerifierMetadata,
+    greedy_sample_from_compact_logits,
+    greedy_sample_from_compact_top_tokens,
+    make_batched_metadata,
+    make_prefill_tree_attention_mask,
+)
+from vllm.v1.spec_decode.ddtree.parent_metadata import (
+    DDTreeParentMetadata,
+    build_padded_parent_ids,
+    full_parent_ids_from_payload,
+)
+from vllm.v1.spec_decode.ddtree.payload import (
+    DDTreeDraftPayload,
+    build_ddtree_payloads_from_logits,
+    build_ddtree_payloads_from_topk,
+    payload_from_tree,
+    tree_from_payload,
+)
+from vllm.v1.spec_decode.ddtree.tree import (
+    DDTree,
+    DDTreeBuildMode,
+    DDTreeNode,
+    DraftCandidate,
+    GreedyDDTreeWalk,
+    build_ddtree,
+    greedy_tree_walk,
+)
+from vllm.v1.spec_decode.ddtree.verify import (
+    DDTreeAttentionVerifierInputs,
+    DDTreeVerificationResult,
+    greedy_verify_payload_from_compact_logits,
+    greedy_verify_payload_from_compact_top_tokens,
+    greedy_verify_payload_from_target_tokens,
+    make_attention_verifier_inputs,
+    metadata_from_payload,
+)
+
+__all__ = [
+    "DDTree",
+    "DDTreeAttentionVerifierInputs",
+    "DDTreeBuildMode",
+    "DDTreeDraftPayload",
+    "DDTreeNode",
+    "DDTreeParentMetadata",
+    "DDTreeVerificationResult",
+    "DDTreeVerifierMetadata",
+    "BatchedDDTreeVerifierMetadata",
+    "DraftCandidate",
+    "GreedyDDTreeWalk",
+    "build_ddtree",
+    "build_ddtree_payloads_from_logits",
+    "build_ddtree_payloads_from_topk",
+    "build_padded_parent_ids",
+    "full_parent_ids_from_payload",
+    "greedy_sample_from_compact_logits",
+    "greedy_sample_from_compact_top_tokens",
+    "greedy_tree_walk",
+    "greedy_verify_payload_from_compact_logits",
+    "greedy_verify_payload_from_compact_top_tokens",
+    "greedy_verify_payload_from_target_tokens",
+    "make_attention_verifier_inputs",
+    "make_batched_metadata",
+    "make_prefill_tree_attention_mask",
+    "metadata_from_payload",
+    "payload_from_tree",
+    "tree_from_payload",
+]

@@ -105,8 +105,9 @@ MTPModelTypes = Literal[
     "glm5_next_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
-DFlashModelTypes = Literal["dflash"]
+DFlashModelTypes = Literal["dflash", "dflash_ddtree"]
 DSparkModelTypes = Literal["dspark"]
+DDTreeTreeMode = Literal["best_first", "root_leaf", "spine_leaf"]
 EagleModelTypes = Literal[
     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
 ]
@@ -710,6 +711,32 @@ class SpeculativeConfig:
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
 
+    ddtree_budget: int | None = Field(default=None, ge=1)
+    """Total non-root draft-tree nodes verified per step with
+    `method="dflash_ddtree"`. Unset uses `num_speculative_tokens`, which is the
+    flat-chain shape. Only used by the DDTree drafter."""
+
+    ddtree_top_k: int | None = Field(default=None, ge=1)
+    """Draft candidates kept per depth when building the DDTree. Unset uses
+    `ddtree_budget`, matching the DDTree reference implementation. Only used by
+    the DDTree drafter."""
+
+    ddtree_chain_seed: bool = False
+    """Seed the DDTree with the top-1 draft chain before best-first expansion,
+    which guarantees the flat chain is always present in the tree. The reference
+    best-first expansion does not do this. Only used by the DDTree drafter."""
+
+    ddtree_tree_mode: DDTreeTreeMode = "best_first"
+    """DDTree topology. `best_first` is the reference cumulative-score
+    expansion. `root_leaf` and `spine_leaf` keep the top-1 spine and attach
+    alternative candidates as leaves under it. Only used by the DDTree
+    drafter."""
+
+    ddtree_disable_tree_verify: bool = False
+    """Verify only the flat top-1 draft chain even when a DDTree payload is
+    available, falling back to ordinary DFlash decoding. Intended as a
+    regression/correctness escape hatch rather than a performance setting."""
+
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
     base-logit candidates. 0 disables the narrowing and scores the full
@@ -770,6 +797,11 @@ class SpeculativeConfig:
             "enable_adaptive_verification",
             "draft_sample_method",
             "dspark_draft_topk",
+            "ddtree_budget",
+            "ddtree_top_k",
+            "ddtree_chain_seed",
+            "ddtree_tree_mode",
+            "ddtree_disable_tree_verify",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",
@@ -2065,6 +2097,34 @@ class SpeculativeConfig:
         than adding rows to the target batch.
         """
         return self.speculator_config.max_num_new_slots_for_drafting
+
+    def use_dflash_ddtree(self) -> bool:
+        """Whether `method="dflash_ddtree"` selected the DDTree drafter."""
+        return self.method == "dflash_ddtree"
+
+    def ddtree_resolved_budget(self) -> int:
+        """Non-root draft-tree nodes verified per step.
+
+        Raises:
+            ValueError: If `num_speculative_tokens` has not been resolved yet.
+        """
+        if self.ddtree_budget is not None:
+            return self.ddtree_budget
+        if self.num_speculative_tokens is None:
+            raise ValueError(
+                "DDTree budget requires resolved num_speculative_tokens."
+            )
+        return self.num_speculative_tokens
+
+    def ddtree_resolved_top_k(self) -> int:
+        """Draft candidates kept per depth when building the tree."""
+        if self.ddtree_top_k is not None:
+            return self.ddtree_top_k
+        return self.ddtree_resolved_budget()
+
+    def use_ddtree_tree_verify(self) -> bool:
+        """Whether DDTree payloads are built and tree-verified this run."""
+        return self.use_dflash_ddtree() and not self.ddtree_disable_tree_verify
 
     def use_dspark(self) -> bool:
         return self.method == "dspark"

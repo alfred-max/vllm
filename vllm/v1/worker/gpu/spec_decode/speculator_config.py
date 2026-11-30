@@ -365,6 +365,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "eagle3": _builtin("eagle.config", "Eagle3SpeculatorConfig"),
     "mtp": _builtin("mtp.config", "MTPSpeculatorConfig"),
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
+    "dflash_ddtree": _builtin("dflash.config", "DFlashDDTreeSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
 }
@@ -499,7 +500,20 @@ def _resolve_checkpoint_config_class(
     """
     declared_cls = _get_draft_declared_config_class(spec_config)
     if spec_config.method is not None:
-        if declared_cls is not None and declared_cls.base_method != spec_config.method:
+        # A method may *specialize* the checkpoint's speculator without switching
+        # to a different one: `dflash_ddtree` runs the same DFlash drafter and
+        # only changes the verification topology, so its config subclasses
+        # `DFlashSpeculatorConfig` and must be accepted for a DFlash checkpoint.
+        specializes_declared = (
+            declared_cls is not None
+            and isinstance(configured_cls, type)
+            and issubclass(configured_cls, declared_cls)
+        )
+        if (
+            declared_cls is not None
+            and declared_cls.base_method != spec_config.method
+            and not specializes_declared
+        ):
             draft = spec_config.draft_model_config
             declared = declared_cls.base_method
             requested = spec_config.custom_method or spec_config.method
