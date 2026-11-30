@@ -228,10 +228,43 @@ declared one, so `method="dflash_ddtree"` against a real DFlash checkpoint faile
 at construction with "the draft model is a 'dflash' checkpoint".
 
 The check now also accepts the request when the configured class is a
-**subclass** of the declared one. That is the precise notion of "specializes this
-checkpoint" versus "switches to an unrelated speculator", so the safety property
-the check was protecting -- you cannot run a DSpark config over a DFlash
-checkpoint -- is preserved.
+**subclass** of the declared one, or when it vouches for the declared
+specialization through `accepts_declared_config`. That is the precise notion of
+"specializes this checkpoint" versus "switches to an unrelated speculator", so
+the safety property the check was protecting -- you cannot run a DSpark config
+over a DFlash checkpoint -- is preserved.
+
+### 9a. Running on a DFlash-derived checkpoint with inert heads
+
+Some checkpoints are plain DFlash drafters that still declare a richer
+speculator. The common case is a DSpark-classed checkpoint whose HF config
+switches the extra machinery off:
+
+```json
+{"architectures": ["Qwen3DSparkModel"], "markov_rank": 0,
+ "enable_confidence_head": false}
+```
+
+`Qwen3DSparkModel` only adds `__init__` on top of `DFlashQwen3Model`, so it is a
+DFlash model plus two heads. With `markov_rank == 0` the Markov head emits a zero
+bias, so `DSparkSpeculator`'s sequential sampling reduces to sampling each
+depth's `compute_draft_logits` independently -- the same distribution the DFlash
+drafter samples. With `enable_confidence_head == false` there is no confidence
+head. With no pruned draft vocabulary there is no draft-to-target remap, which
+matters because the DFlash greedy path does not apply one.
+
+`DFlashDDTreeSpeculatorConfig.accepts_declared_config` accepts exactly that
+combination and nothing more: declared base is `dspark`, `markov_rank` is 0, no
+confidence head, and no pruned draft vocabulary. DDTree itself stays free of
+DSpark drafting logic -- the guard is a checkpoint-compatibility predicate in the
+DDTree config, not a second drafting path.
+
+Consequence for benchmarking: that checkpoint's `method="dspark"` baseline runs a
+different speculator class, so it is not a clean control for DDTree. The clean
+control is `method="dflash"` on the same checkpoint; `dflash_ddtree` must match
+`dflash` token for token. Differences between `dspark` and `dflash` are
+speculator-side and were already possible before DDTree.
+
 
 ### 10. `vllm/v1/worker/gpu/spec_decode/dflash/ddtree_speculator.py` (new)
 

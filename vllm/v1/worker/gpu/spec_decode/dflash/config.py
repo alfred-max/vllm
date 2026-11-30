@@ -131,3 +131,45 @@ class DFlashDDTreeSpeculatorConfig(DFlashSpeculatorConfig):
         # draft's method, so adapt it as the DFlash model it actually is.
         wrap_eagle_hf_config(spec, "dflash")
 
+    @classmethod
+    def accepts_declared_config(
+        cls, spec: "SpeculativeConfig", declared_cls: type
+    ) -> bool:
+        """Allow DDTree on a DFlash-derived checkpoint whose extra heads are off.
+
+        Some DFlash-derived checkpoints declare a richer speculator (DSpark)
+        while still being plain DFlash drafters: the Markov bias and the
+        confidence head are disabled in the HF config. For those, the richer
+        speculator's sequential sampling reduces to sampling each depth's
+        `compute_draft_logits` with a zero bias, which is what the DFlash drafter
+        does. DDTree only changes verification topology, never drafting, so such
+        a checkpoint can run it unchanged.
+
+        Every condition must hold, so this cannot silently enable the richer
+        path on a checkpoint that actually uses it.
+        """
+        if not (
+            isinstance(declared_cls, type)
+            and issubclass(declared_cls, DFlashSpeculatorConfig)
+        ):
+            return False
+        if declared_cls.base_method != "dspark":
+            return False
+        draft = spec.draft_model_config
+        if draft is None:
+            return False
+        hf_config = draft.hf_config
+        if getattr(hf_config, "markov_rank", 0):
+            return False
+        if getattr(hf_config, "enable_confidence_head", False):
+            return False
+        # A pruned draft vocabulary needs the richer speculator's greedy
+        # draft-to-target remap, which the DFlash path does not apply.
+        draft_vocab = getattr(hf_config, "draft_vocab_size", None)
+        if (
+            draft_vocab is not None
+            and draft_vocab < spec.target_model_config.get_vocab_size()
+        ):
+            return False
+        return True
+
