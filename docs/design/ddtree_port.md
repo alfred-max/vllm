@@ -368,40 +368,44 @@ second step):
 
 ### Payload plumbing (done)
 
-A payload travels ``propose -> DraftTokenIds -> scheduler -> SchedulerOutput``:
+Payloads stay **inside the worker**. The drafter builds them at the end of a
+step; the same runner adopts them at the start of the next step, which is the
+step that verifies those drafts.
 
-* `DraftTokenIds.ddtree_payloads` carries it out of the worker.
-* `ModelRunner.take_ddtree_payloads()` reads it off the speculator, and
-  `take_draft_token_ids()` attaches it, so the existing worker call site needs
-  no change.
-* `Scheduler._ddtree_payloads` holds it per request. It is dropped on finish,
-  prefill chunk, preemption, and whenever the row it describes is trimmed.
-* `SchedulerOutput.scheduled_ddtree_payloads` forwards it for the step whose row
-  it describes. Consumption is one-shot: the payload is popped either way, so it
-  can never be applied to a different draft.
+* `ModelRunner._ddtree_pending` holds the payloads built by the last `propose`.
+* `ModelRunner._ddtree_active` holds the payloads the current step may verify,
+  adopted by `_promote_ddtree_payloads()` during input preparation.
 
-**The scheduler's row is not authoritative.** In the normal path
+An earlier attempt routed payloads out through `DraftTokenIds` to the scheduler
+and back on `SchedulerOutput`. That does not work, for two independent reasons:
+
+1. `take_draft_token_ids` is a `collective_rpc` call, so the payload would have
+   to be serialized across the worker RPC for no gain -- the only consumer is
+   the worker itself.
+2. Under async scheduling the next step is scheduled *before* these drafts
+   exist, so a scheduler-mediated route cannot deliver a tree for the step that
+   needs it without extra machinery.
+
+The scheduler route is still the right place for one thing: when the tree is
+wider than `num_speculative_tokens`, the scheduler has to allocate that many rows
+(see "Remaining work"). That needs only a node **count**, not a payload, so it is
+a much smaller contract than shipping trees through the scheduler.
+
+**What the scheduler's spec row actually contains.** In the normal path
 `set_draft_tokens` records only the draft *width* when the batch has no
-structured-output requests, and `get_draft_tokens` then returns
-``[-1] * width``. The real draft ids live in `req_states.draft_tokens` on the
-runner, which is what `combine_sampled_and_draft_tokens` reads. So:
-
-* the scheduler matches on **width** (and on exact tokens when the row does hold
-  real ids, i.e. the structured-output and `update_draft_token_ids_in_output`
-  paths);
-* the **runner** owns the authoritative value check, because only it can compare
-  the tree against the row it is about to verify. That check belongs where the
-  tree rows are built.
-
-Getting this backwards is a silent failure: an exact-token match in the
-scheduler would simply never fire, payloads would always be dropped, and the run
-would look correct.
+structured-output requests, and `get_draft_tokens` then returns ``[-1] * width``.
+The real draft ids live in `req_states.draft_tokens`, which is what
+`combine_sampled_and_draft_tokens` reads. So the only authoritative value check
+is the one in the runner, comparing a payload against the row it is about to
+verify (`_report_first_ddtree_payload`). An exact-token check anywhere upstream
+would silently never fire, and the run would look correct while every tree was
+dropped.
 
 Note what the check does and does not prove. `flat_draft_token_ids` is the flat
 chain the drafter also scheduled, so a match means "this tree was built for this
 row". It does **not** mean the row already carries the tree's node tokens: for a
 branched tree they differ, and feeding them is the row-wiring step's job. Until
-that step lands, a forwarded payload changes nothing.
+that step lands, an adopted payload changes nothing.
 
 ### What is implemented
 

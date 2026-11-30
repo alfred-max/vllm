@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.metrics.stats import SchedulerIterationDetails
-    from vllm.v1.spec_decode.ddtree.payload import DDTreeDraftPayload
 else:
     AuxRequestOutput = object
     KVConnectorStats = object
@@ -395,11 +394,6 @@ class DraftTokenIds:
     req_ids: list[str]
     # num_reqs x num_draft_tokens
     draft_token_ids: list[list[int]]
-    # DDTree draft payloads by request id, for drafters that verify a tree
-    # instead of a flat chain. None unless the speculative method builds one.
-    # A payload describes exactly `draft_token_ids`' row, so the scheduler drops
-    # it once that row is trimmed or replaced.
-    ddtree_payloads: dict[str, "DDTreeDraftPayload"] | None = None
 
 
 def make_empty_encoder_model_runner_output(

@@ -332,7 +332,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
-        # One-shot observability for the DDTree round trip.
+        # DDTree payloads: built at the end of a step, used at the start of the
+        # next one, both inside this worker.
+        self._ddtree_pending: dict[str, "DDTreeDraftPayload"] = {}
+        self._ddtree_active: dict[str, "DDTreeDraftPayload"] = {}
         self._ddtree_received_reported = False
 
         # Built before memory profiling; block tables are attached at KV init.
@@ -1521,14 +1524,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
-        # The scheduler only forwards a tree for a row it scheduled exactly, so
-        # this is the other end of the propose -> scheduler -> runner round trip.
-        ddtree_payloads = getattr(
-            scheduler_output, "scheduled_ddtree_payloads", None
-        )
-        if ddtree_payloads and not self._ddtree_received_reported:
-            self._ddtree_received_reported = True
-            self._report_first_ddtree_payload(ddtree_payloads)
+        # Adopt the trees the drafter built at the end of the previous step.
+        # They describe the drafts about to be verified, not the ones in this
+        # scheduler output, so they are promoted here rather than carried along.
+        self._promote_ddtree_payloads()
         num_draft_tokens_per_req = None
         if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
             # No draft token scheduled (common case).
@@ -2469,6 +2468,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            # Take the trees for exactly these drafts. The next step adopts them
+            # in `_promote_ddtree_payloads`.
+            self._ddtree_pending = self.take_ddtree_payloads()
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
@@ -2511,12 +2513,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _report_first_ddtree_payload(
         self, payloads: dict[str, "DDTreeDraftPayload"]
     ) -> None:
-        """One-shot check that a tree reached the step that will verify it.
+        """One-shot check that a tree found the drafts it describes.
 
-        The scheduler can only match the row width, so this is where the
-        authoritative value check happens: the runner knows the real draft ids
-        it is about to feed the target. Reporting a mismatch here is much
-        cheaper than debugging wrong acceptance counts later.
+        This is the authoritative check: the payload was built for a row, and
+        this is the row about to be verified. A mismatch means the tree belongs
+        to drafts that were trimmed or replaced since, and reporting it here is
+        much cheaper than debugging wrong acceptance counts later.
         """
 
         req_id, payload = next(iter(payloads.items()))
@@ -2537,8 +2539,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             verdict = "does NOT match"
         logger.info(
-            "DDTree payload reached the runner for %d request(s); first has %d "
-            "node(s), flat=%s, and its flat chain %s the row this step verifies.",
+            "DDTree tree adopted for %d request(s); first has %d node(s), "
+            "flat=%s, and its flat chain %s the draft row this step verifies.",
             len(payloads),
             payload.num_tree_nodes,
             payload.is_flat_chain(),
@@ -2561,16 +2563,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return {}
         return take()
 
+    def _promote_ddtree_payloads(self) -> None:
+        """Take the payloads the drafter just built as this step's trees.
+
+        Payloads stay inside the worker on purpose. They are produced at the end
+        of one step and consumed at the start of the next by the same runner, so
+        routing them through the engine core would mean serializing a whole tree
+        across the worker RPC for no gain -- and would break under async
+        scheduling, where the next step is scheduled before these drafts exist.
+        """
+
+        pending = self._ddtree_pending
+        self._ddtree_pending = {}
+        if not pending:
+            self._ddtree_active = {}
+            return
+        self._ddtree_active = pending
+        if not self._ddtree_received_reported:
+            self._ddtree_received_reported = True
+            self._report_first_ddtree_payload(pending)
+
     def take_draft_token_ids(self) -> DraftTokenIds | None:
-        draft_token_ids = self.draft_tokens_handler.get_draft_tokens()
-        if draft_token_ids is None:
-            return None
-        # Attach the tree payloads that describe these same drafts, so the
-        # scheduler can decide per request whether the row is tree-backed.
-        payloads = self.take_ddtree_payloads()
-        if payloads:
-            draft_token_ids.ddtree_payloads = payloads
-        return draft_token_ids
+        return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()
     @step_eplb_after()
