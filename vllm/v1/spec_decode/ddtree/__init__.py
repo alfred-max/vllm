@@ -48,12 +48,15 @@ from vllm.v1.spec_decode.ddtree.parent_metadata import (
     build_padded_parent_ids,
     full_parent_ids_from_payload,
 )
-from vllm.v1.spec_decode.ddtree.payload import (
-    DDTreeDraftPayload,
+from vllm.v1.spec_decode.ddtree.payload import (    DDTreeDraftPayload,
     build_ddtree_payloads_from_logits,
     build_ddtree_payloads_from_topk,
     payload_from_tree,
     tree_from_payload,
+)
+from vllm.v1.spec_decode.ddtree.runtime import (
+    DDTreeStepOutcome,
+    build_step_outcome,
 )
 from vllm.v1.spec_decode.ddtree.tree import (
     DDTree,
@@ -91,6 +94,7 @@ __all__ = [
     "DDTreeNode",
     "DDTreeParentMetadata",
     "DDTreeRowPlan",
+    "DDTreeStepOutcome",
     "DDTreeVerificationResult",
     "DDTreeVerifierMetadata",
     "DDTreeWalkResult",
@@ -104,6 +108,7 @@ __all__ = [
     "build_ddtree_payloads_from_logits",
     "build_ddtree_payloads_from_topk",
     "build_padded_parent_ids",
+    "build_step_outcome",
     "builder_supports_tree_mask",
     "compaction_pairs",
     "full_parent_ids_from_payload",

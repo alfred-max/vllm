@@ -559,6 +559,61 @@ parent-row construction, and the flex mask composition end to end.
 
 
 
+### One-step outcome (done)
+
+`ddtree/runtime.py::build_step_outcome` is the runner-facing seam. Given the
+payloads, each request's anchor row and position, the target's argmax per verifier
+row, and the KV slot each row was written to, it returns the tokens to commit, the
+sampled/rejected counts, and the ``(source, destination)`` KV copies.
+
+Acceptance and KV copying are deliberately one call: a branched tree accepted
+without its copies would read the wrong cache next step, and copies made without
+the acceptance would commit a path the target never agreed with.
+
+Requests that were not verified as a tree report `decided == False`; the caller
+keeps the engine's own counts for them, so a mixed batch needs no special case.
+
+The runner side is deliberately not written yet: it needs the sampler's
+`SamplerOutput` and the KV cache's copy primitive, and both must be exercised
+against a live server. What remains there is gathering the inputs (a row argmax
+vector, the per-row slot vector, `slot_for_position`) and writing the results back.
+
+### The runner patch, precisely
+
+All five steps land in one region, `model_runner.execute_model`, between the
+sampling call and the postprocess:
+
+1. **Gather (after `self.sample(...)` returns `sampler_output, num_sampled,
+   num_rejected`)** -- the rows of each decided request are contiguous:
+   `anchor_row = query_start_loc[request]`, and the rows after it carry the tree's
+   nodes in payload order. For a greedy request the per-row argmax is the token
+   sampled at that logits row; `logits_indices` maps rows to logits.
+2. **Call** `build_step_outcome(payloads=..., anchor_rows=..., anchor_positions=
+   plan.positions[anchor_row], row_argmax=..., row_slots=..., slot_for_position=
+   ..., draft_widths=...)`. `slot_for_position(request, position)` resolves a
+   committed position through the request's block table, which the runner already
+   has as `block_tables` plus the block size.
+3. **Counts** -- write `outcome.num_sampled` / `num_rejected` back into the two
+   tensors for the requests with `decided == True`, and leave the others alone.
+   This is what `postprocess_sampled` and `post_update` consume.
+4. **Tokens** -- the tokens to commit for a decided request are
+   `accepted_token_ids + (bonus,)`, replacing the sampler's tokens for that
+   request before `postprocess_sampled` appends them.
+5. **KV copies** -- apply `outcome.kv_copies` per layer with
+   `copy_kv_cache_blocks_inplace` (already imported in `model_runner`). It runs
+   before the next step reads the cache, i.e. in the same postprocess, after
+   sampling.
+
+The risk profile is why this is separated: steps 3-5 mutate every request's
+counts, tokens and cache. A mistake there corrupts output silently, while
+`build_step_outcome` is the part that decides *what* to write and is covered by
+tests. So wire 1-2 first, log `outcome` against the engine's own counts for a flat
+tree (they must agree), and only then enable 3-5.
+
+
+
+
+
 ### Remaining work, in order
 
 1. **Payload plumbing** (`vllm/v1/outputs.py` `DraftTokenIds`, `gpu_worker.py`,
