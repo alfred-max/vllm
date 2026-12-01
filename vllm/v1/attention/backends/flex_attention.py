@@ -329,6 +329,60 @@ def bidirectional_mask_mod(
     return q_idx >= 0
 
 
+def ddtree_logical_mask(
+    *,
+    base_mask: torch.Tensor,
+    q_req: torch.Tensor,
+    logical_q_idx: torch.Tensor,
+    logical_kv_idx: torch.Tensor,
+    decode_offset: torch.Tensor,
+    parent_ids: torch.Tensor,
+    num_tree_tokens: torch.Tensor,
+) -> torch.Tensor:
+    """Apply DDTree ancestor visibility to logical FlexAttention indices.
+
+    A tree-verification batch holds, per request, one anchor row followed by one
+    row per draft-tree node. Tree rows must see the whole committed prefix, their
+    own ancestors, and themselves -- never a sibling branch, which a causal mask
+    would allow because siblings are adjacent rows.
+
+    Args:
+        base_mask: The causal mask for these indices.
+        q_req: Request index of each query row.
+        logical_q_idx: Logical query positions.
+        logical_kv_idx: Logical key positions.
+        decode_offset: First row of each request's verification block.
+        parent_ids: `[num_reqs, max_tree_slots]`; slot 0 is the anchor, a
+            non-negative value is the parent slot, `-1` reads only the prefix.
+        num_tree_tokens: `[num_reqs]`; tree nodes per request, 0 for a flat row.
+
+    Returns:
+        The base mask for non-tree rows, and ancestor-only visibility for tree
+        rows.
+    """
+
+    max_tree_slots = parent_ids.shape[1]
+    tree_start = decode_offset[q_req]
+    q_rel = logical_q_idx - tree_start
+    kv_rel = logical_kv_idx - tree_start
+    q_tree_len = num_tree_tokens[q_req]
+    # Row 0 of the block is the anchor, which keeps the causal mask.
+    is_tree_node_query = (q_tree_len > 0) & (q_rel > 0) & (q_rel <= q_tree_len)
+
+    # The committed prefix, the anchor row, and the row itself.
+    visible = (logical_kv_idx < tree_start) | (kv_rel == 0) | (kv_rel == q_rel)
+    # Walk up the parent chain. Bounded by the table width, so this is a fixed
+    # number of steps rather than a data-dependent loop.
+    ancestor = torch.clamp(q_rel, min=0, max=max_tree_slots - 1).to(torch.long)
+    for _ in range(max_tree_slots):
+        parent = parent_ids[q_req, ancestor]
+        parent = torch.where(parent < 0, torch.zeros_like(parent), parent)
+        visible = visible | (kv_rel == parent)
+        ancestor = torch.clamp(parent, min=0, max=max_tree_slots - 1).to(torch.long)
+
+    return torch.where(is_tree_node_query, visible, base_mask)
+
+
 # Type alias for the block sparsity hint callable signature.
 _block_sparsity_hint_signature = Callable[
     [torch.Tensor, torch.Tensor, int], torch.Tensor
@@ -398,6 +452,11 @@ class FlexAttentionMetadata:
     kv_block_size: int = 16
     transformed_score_mod: _score_mod_signature | None = None
     sliding_window: int | None = None
+    # DDTree tree verification: per-request parent slots (`[num_reqs,
+    # max_tree_slots]`, slot 0 is the anchor) and the number of tree nodes. Both
+    # None for ordinary batches, which keeps the causal mask.
+    ddtree_parent_ids: torch.Tensor | None = None
+    ddtree_num_tree_tokens: torch.Tensor | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
     block_sparsity_hint: BlockSparsityHint | None = None
     # Reference Sliding Window Attention (R-SWA): per-request prefix length
@@ -472,7 +531,25 @@ class FlexAttentionMetadata:
             (is_valid, logical_q_idx, logical_kv_idx) = (
                 self._convert_physical_to_logical(self.doc_ids, q_idx, physical_kv_idx)
             )
-            return is_valid & self.logical_mask_mod(b, h, logical_q_idx, logical_kv_idx)
+            base_mask = self.logical_mask_mod(
+                b, h, logical_q_idx, logical_kv_idx
+            )
+            if (
+                self.ddtree_parent_ids is not None
+                and self.ddtree_num_tree_tokens is not None
+            ):
+                # Tree rows replace the causal mask with ancestor-only
+                # visibility; every other row keeps `base_mask`.
+                base_mask = ddtree_logical_mask(
+                    base_mask=base_mask,
+                    q_req=self.doc_ids[q_idx],
+                    logical_q_idx=logical_q_idx,
+                    logical_kv_idx=logical_kv_idx,
+                    decode_offset=self.decode_offset,
+                    parent_ids=self.ddtree_parent_ids,
+                    num_tree_tokens=self.ddtree_num_tree_tokens,
+                )
+            return is_valid & base_mask
 
         return final_mask_mod
 
@@ -1018,6 +1095,8 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        ddtree_parent_ids: torch.Tensor | None = None,
+        ddtree_num_tree_tokens_cpu: torch.Tensor | None = None,
     ) -> FlexAttentionMetadata:
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
@@ -1106,6 +1185,31 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 logical_mask_mod = self.custom_logical_mask_mod
             sliding_window = self.sliding_window
 
+        ddtree_num_tree_tokens = None
+        if ddtree_parent_ids is not None:
+            if ddtree_num_tree_tokens_cpu is None:
+                raise ValueError(
+                    "ddtree_parent_ids requires ddtree_num_tree_tokens_cpu"
+                )
+            if ddtree_parent_ids.ndim != 2 or ddtree_parent_ids.shape[0] != num_reqs:
+                raise ValueError(
+                    "ddtree_parent_ids must be [num_reqs, max_tree_slots], got "
+                    f"{tuple(ddtree_parent_ids.shape)} for {num_reqs} request(s)"
+                )
+            if (
+                ddtree_num_tree_tokens_cpu.ndim != 1
+                or ddtree_num_tree_tokens_cpu.numel() != num_reqs
+            ):
+                raise ValueError(
+                    "ddtree_num_tree_tokens_cpu must be [num_reqs], got "
+                    f"{tuple(ddtree_num_tree_tokens_cpu.shape)} for "
+                    f"{num_reqs} request(s)"
+                )
+            ddtree_num_tree_tokens = ddtree_num_tree_tokens_cpu.to(
+                ddtree_parent_ids.device,
+                non_blocking=True,
+            )
+
         out = self._make_metadata(
             causal=common_attn_metadata.causal,
             logical_mask_mod=logical_mask_mod,
@@ -1140,6 +1244,8 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             mm_prefix_range=common_attn_metadata.mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
             rswa_window=self.rswa_window,
+            ddtree_parent_ids=ddtree_parent_ids,
+            ddtree_num_tree_tokens=ddtree_num_tree_tokens,
         )
 
         # Pre-build block_mask so it is ready before CUDA graph capture.

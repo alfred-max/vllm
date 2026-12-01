@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -337,6 +338,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_pending: dict[str, "DDTreeDraftPayload"] = {}
         self._ddtree_active: dict[str, "DDTreeDraftPayload"] = {}
         self._ddtree_received_reported = False
+        self._ddtree_row_layout_checked = False
+        # Off by default: enabling it changes what the target verifies, so it is
+        # an explicit opt-in rather than a side effect of the method name.
+        self._ddtree_verify_tree = os.getenv("VLLM_DDTREE_VERIFY_TREE", "0") == "1"
+        self._ddtree_attn_metadata = None
+        self._ddtree_verify_reported = False
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -1638,6 +1645,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_state.num_new_sampled_tokens_per_step,
         )
 
+        if (
+            self._ddtree_active
+            and not self._ddtree_row_layout_checked
+            and not batch_req_state.has_prefill
+        ):
+            self._ddtree_row_layout_checked = True
+            self._check_ddtree_row_layout(req_ids, idx_mapping, query_start_loc)
+
+        # Tree verification is opt-in and only wired for a flat tree so far, so
+        # this normally leaves metadata None and the batch is verified as a chain.
+        self._ddtree_attn_metadata = None
+        if self._ddtree_verify_tree and self._ddtree_active:
+            self._ddtree_attn_metadata = self._build_ddtree_attn_metadata(
+                req_ids, query_start_loc_np
+            )
+
         fast_prefill = None
         if self.fast_prefill is not None:
             fast_prefill = self.fast_prefill.prepare(
@@ -2100,6 +2123,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # from the zeroed dummy block tables instead of retaining state
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                model_specific_attn_metadata=self._ddtree_attn_metadata,
             )
 
         input_ids = input_batch.input_ids
@@ -2562,6 +2586,204 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if take is None:
             return {}
         return take()
+
+    def _check_ddtree_row_layout(
+        self,
+        req_ids: list[str],
+        idx_mapping: torch.Tensor,
+        query_start_loc: torch.Tensor,
+    ) -> None:
+        """Check the row layout DDTree wiring depends on.
+
+        Per request the target batch is
+        ``[anchor, draft_0, ..., draft_{k-1}]`` at positions
+        ``[p, p+1, ..., p+k]``. `plan_tree_rows` places a payload as
+        ``[anchor, node_0, ..., node_{k-1}]`` at ``[p, p+depth_0, ...]``, which is
+        the same layout for a flat tree and differs only in positions for a
+        branched one.
+
+        Confirming that on real data means the wiring can be a substitution of
+        tokens and positions rather than a re-layout of the batch. This runs
+        once and never changes a tensor.
+        """
+
+        from vllm.v1.spec_decode.ddtree.tree_rows import (
+            plan_parent_rows,
+            plan_tree_rows,
+        )
+
+        num_reqs = len(req_ids)
+        starts = [int(row) for row in query_start_loc[: num_reqs + 1].tolist()]
+        total_rows = starts[-1] if starts else 0
+        positions = [
+            int(p) for p in self.input_buffers.positions[:total_rows].tolist()
+        ]
+        input_ids = [
+            int(t) for t in self.input_buffers.input_ids[:total_rows].tolist()
+        ]
+        drafts = self.req_states.draft_tokens[idx_mapping[:num_reqs]].tolist()
+
+        checked = 0
+        branched = 0
+        first_branched = None
+        mismatches: list[str] = []
+        for request in range(num_reqs):
+            payload = self._ddtree_active.get(req_ids[request])
+            if payload is None:
+                continue
+            start, end = starts[request], starts[request + 1]
+            width = len(payload.flat_draft_token_ids)
+            if end - start < 1 + width:
+                mismatches.append(
+                    f"{req_ids[request]}: {end - start} row(s) for 1+{width}"
+                )
+                continue
+            row_drafts = [int(token) for token in drafts[request][:width]]
+            if tuple(row_drafts) != payload.flat_draft_token_ids:
+                # The tree belongs to drafts this step is not verifying, so its
+                # layout says nothing about this batch.
+                continue
+
+            plan = plan_tree_rows(
+                payloads=[payload],
+                anchor_token_ids=[input_ids[start]],
+                anchor_positions=[positions[start]],
+                chain_token_ids=[row_drafts],
+            )
+            if not payload.is_flat_chain():
+                # Expected: a branched tree reuses positions across siblings, so
+                # wiring it means overriding them. Report it, do not fail.
+                branched += 1
+                if first_branched is None:
+                    slots, counts = plan_parent_rows(plan)
+                    first_branched = (
+                        req_ids[request],
+                        list(plan.positions),
+                        list(positions[start : start + len(plan.positions)]),
+                        list(slots[0]),
+                        (tuple(plan.depths), counts[0]),
+                    )
+                continue
+
+            checked += 1
+            for offset in range(1 + width):
+                row = start + offset
+                if plan.positions[offset] != positions[row]:
+                    mismatches.append(
+                        f"{req_ids[request]} row {offset}: actual position "
+                        f"{positions[row]}, planned {plan.positions[offset]}"
+                    )
+                    break
+                if plan.token_ids[offset] != input_ids[row]:
+                    mismatches.append(
+                        f"{req_ids[request]} row {offset}: actual token "
+                        f"{input_ids[row]}, planned {plan.token_ids[offset]}"
+                    )
+                    break
+
+        if mismatches:
+            logger.warning(
+                "DDTree row layout does NOT match plan_tree_rows for %d flat "
+                "request(s). First mismatches: %s",
+                checked,
+                "; ".join(mismatches[:3]),
+            )
+        elif checked:
+            logger.info(
+                "DDTree row layout matches plan_tree_rows for %d flat request(s): "
+                "anchor + nodes at depth positions, tokens identical. "
+                "%d branched tree(s) still need position overrides.",
+                checked,
+                branched,
+            )
+        elif branched:
+            logger.info(
+                "DDTree row layout: %d branched tree(s) reached the batch; their "
+                "positions need overriding before they can be verified.",
+                branched,
+            )
+            if first_branched is not None:
+                req_id, planned, actual, slots, shape = first_branched
+                depths, node_count = shape
+                logger.info(
+                    "DDTree tree shape (%s): %d node(s), depths=%s; positions "
+                    "actual=%s planned=%s; parent slots=%s.",
+                    req_id,
+                    node_count,
+                    depths,
+                    actual,
+                    planned,
+                    slots,
+                )
+
+    def _build_ddtree_attn_metadata(
+        self,
+        req_ids: list[str],
+        query_start_loc_np: np.ndarray,
+    ) -> "DDTreeAttnMetadata":
+        """Parent rows for the trees this batch verifies.
+
+        Runs on the host with no device sync: the payloads are already in this
+        worker and the row starts are a CPU array. Only a flat tree is accepted
+        for now -- a branched one needs the tree-aware sampler and KV compaction
+        to be wired, and verifying it as a chain would answer the wrong question,
+        so it fails loudly instead.
+
+        Raises:
+            NotImplementedError: If a branched tree reached the batch.
+            RuntimeError: If a request has too few rows for its tree.
+        """
+
+        from vllm.v1.spec_decode.ddtree.attn import DDTreeAttnMetadata
+        from vllm.v1.spec_decode.ddtree.parent_metadata import (
+            full_parent_ids_from_payload,
+        )
+
+        rows: list[tuple[int, ...]] = []
+        counts: list[int] = []
+        width = 1
+        for index, req_id in enumerate(req_ids):
+            payload = self._ddtree_active.get(req_id)
+            if payload is None:
+                rows.append(())
+                counts.append(0)
+                continue
+            if not payload.is_flat_chain():
+                raise NotImplementedError(
+                    "DDTree tree verification is wired for a flat tree only: "
+                    f"request {req_id} has a branched tree "
+                    f"({payload.num_tree_nodes} nodes). Set "
+                    "ddtree_chain_seed=true and ddtree_budget=num_speculative_"
+                    "tokens, or unset VLLM_DDTREE_VERIFY_TREE. Verifying a "
+                    "branched tree as a chain would produce wrong tokens."
+                )
+            start = int(query_start_loc_np[index])
+            end = int(query_start_loc_np[index + 1])
+            if end - start < 1 + payload.num_tree_nodes:
+                raise RuntimeError(
+                    f"request {req_id} has {end - start} row(s) but its tree "
+                    f"needs {1 + payload.num_tree_nodes}"
+                )
+            parents = full_parent_ids_from_payload(payload)
+            rows.append(parents)
+            counts.append(payload.num_tree_nodes)
+            width = max(width, len(parents))
+
+        padded = [row + (-1,) * (width - len(row)) for row in rows]
+        metadata = DDTreeAttnMetadata(
+            parent_ids=torch.tensor(padded, dtype=torch.int32),
+            num_tree_tokens_cpu=torch.tensor(counts, dtype=torch.int32),
+        )
+        if not self._ddtree_verify_reported:
+            self._ddtree_verify_reported = True
+            logger.info(
+                "DDTree tree verification active: %d request(s), first parent "
+                "slots %s (slot 0 is the anchor). Output must match the "
+                "chain-verified run for a flat tree.",
+                len(req_ids),
+                list(padded[0]) if padded else [],
+            )
+        return metadata
 
     def _promote_ddtree_payloads(self) -> None:
         """Take the payloads the drafter just built as this step's trees.

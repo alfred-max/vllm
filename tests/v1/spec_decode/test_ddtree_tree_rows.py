@@ -19,6 +19,7 @@ from vllm.v1.spec_decode.ddtree.tree_rows import (
     NOT_A_TREE_NODE,
     PREFIX_PARENT_ROW,
     ancestor_rows,
+    plan_parent_rows,
     plan_tree_rows,
     visibility_pairs,
 )
@@ -83,6 +84,64 @@ def test_branched_siblings_share_a_position() -> None:
     # 21's parent is 11's row, not the anchor and not its sibling.
     assert plan.parent_rows[3] == 1
     assert plan.parent_rows[1] == plan.parent_rows[2] == 0
+
+
+def test_plan_parent_rows_for_branched_tree() -> None:
+    plan = plan_tree_rows(
+        payloads=[_branched_payload()],
+        anchor_token_ids=[100],
+        anchor_positions=[10],
+    )
+
+    slots, counts = plan_parent_rows(plan)
+
+    # Slot 0 is the anchor (-1: prefix only). Nodes 11 and 12 are root children,
+    # so their parent is the anchor (slot 0). Node 21's parent is node 11 (slot 1).
+    assert slots == ((-1, 0, 0, 1),)
+    assert counts == (3,)
+
+
+def test_plan_parent_rows_for_flat_tree_is_a_chain() -> None:
+    plan = plan_tree_rows(
+        payloads=[_chain_payload()],
+        anchor_token_ids=[100],
+        anchor_positions=[10],
+    )
+
+    slots, counts = plan_parent_rows(plan)
+
+    assert slots == ((-1, 0, 1, 2),)
+    assert counts == (3,)
+
+
+def test_plan_parent_rows_pads_a_mixed_batch() -> None:
+    plan = plan_tree_rows(
+        payloads=[_branched_payload(), None],
+        anchor_token_ids=[100, 200],
+        anchor_positions=[10, 50],
+        chain_token_ids=[None, (41, 42)],
+    )
+
+    slots, counts = plan_parent_rows(plan)
+
+    # A request with no payload reports 0 tree nodes, so the mask leaves its
+    # causal rows alone; its row is padded to the batch width.
+    assert counts == (3, 0)
+    assert len(slots[0]) == len(slots[1]) == 4
+    assert slots[1][3] == PREFIX_PARENT_ROW
+
+
+def test_plan_parent_rows_without_a_tree() -> None:
+    plan = plan_tree_rows(
+        payloads=[None],
+        anchor_token_ids=[7],
+        anchor_positions=[0],
+    )
+
+    slots, counts = plan_parent_rows(plan)
+
+    assert slots == ((-1,),)
+    assert counts == (0,)
 
 
 def test_visibility_excludes_siblings() -> None:

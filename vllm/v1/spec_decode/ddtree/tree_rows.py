@@ -230,6 +230,52 @@ def ancestor_rows(plan: DDTreeRowPlan, row: int) -> tuple[int, ...]:
     return tuple(ancestors)
 
 
+def plan_parent_rows(
+    plan: DDTreeRowPlan,
+) -> tuple[tuple[tuple[int, ...], ...], tuple[int, ...]]:
+    """Per-request parent slots and tree node counts, padded to one width.
+
+    Slot 0 is the request's anchor row. Slot ``i >= 1`` is tree node ``i - 1``,
+    and its value is the slot of its parent, or ``-1`` when that row reads only
+    the committed prefix. This is exactly the ``(ddtree_parent_ids,
+    ddtree_num_tree_tokens)`` contract of the flex attention metadata.
+
+    Args:
+        plan: The row plan the batch was laid out with.
+
+    Returns:
+        ``(parent_slots, num_tree_tokens)``. Every parent row is padded to the
+        widest request with ``-1``; a request without a payload has
+        ``num_tree_tokens == 0``, so the mask leaves its causal rows alone.
+    """
+
+    num_requests = len(plan.num_rows_per_request)
+    per_request: list[tuple[int, ...]] = []
+    counts: list[int] = []
+    for request in range(num_requests):
+        anchor = plan.anchor_row(request)
+        parents: list[int] = []
+        tree_nodes = 0
+        for row in plan.request_rows(request):
+            parent = plan.parent_rows[row]
+            # Rows are numbered from the anchor, so slot == row - anchor.
+            parents.append(
+                PREFIX_PARENT_ROW if parent == PREFIX_PARENT_ROW else parent - anchor
+            )
+            if plan.compact_index[row] != NOT_A_TREE_NODE:
+                tree_nodes += 1
+        per_request.append(tuple(parents))
+        counts.append(tree_nodes)
+
+    width = max((len(parents) for parents in per_request), default=1)
+    width = max(width, 1)
+    padded = tuple(
+        parents + (PREFIX_PARENT_ROW,) * (width - len(parents))
+        for parents in per_request
+    )
+    return padded, tuple(counts)
+
+
 def visibility_pairs(plan: DDTreeRowPlan) -> tuple[tuple[int, int], ...]:
     """``(query_row, key_row)`` pairs a tree mask must allow.
 

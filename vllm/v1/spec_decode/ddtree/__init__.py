@@ -18,6 +18,16 @@ The package is split so that each stage can be tested in isolation:
 * `ddtree.parent_metadata` -- root-plus-tree parent rows for state replay.
 """
 
+from vllm.v1.spec_decode.ddtree.accept import (
+    DDTreeWalkResult,
+    accepted_depth,
+    greedy_accept,
+    greedy_accept_batch,
+)
+from vllm.v1.spec_decode.ddtree.attn import (
+    DDTreeAttnMetadata,
+    builder_supports_tree_mask,
+)
 from vllm.v1.spec_decode.ddtree.compact import (
     DDTreeAcceptance,
     accepted_rows,
@@ -57,6 +67,7 @@ from vllm.v1.spec_decode.ddtree.tree import (
 from vllm.v1.spec_decode.ddtree.tree_rows import (
     DDTreeRowPlan,
     ancestor_rows,
+    plan_parent_rows,
     plan_tree_rows,
     visibility_pairs,
 )
@@ -73,6 +84,7 @@ from vllm.v1.spec_decode.ddtree.verify import (
 __all__ = [
     "DDTree",
     "DDTreeAcceptance",
+    "DDTreeAttnMetadata",
     "DDTreeAttentionVerifierInputs",
     "DDTreeBuildMode",
     "DDTreeDraftPayload",
@@ -81,19 +93,24 @@ __all__ = [
     "DDTreeRowPlan",
     "DDTreeVerificationResult",
     "DDTreeVerifierMetadata",
+    "DDTreeWalkResult",
     "BatchedDDTreeVerifierMetadata",
     "DraftCandidate",
     "GreedyDDTreeWalk",
+    "accepted_depth",
     "accepted_rows",
     "ancestor_rows",
     "build_ddtree",
     "build_ddtree_payloads_from_logits",
     "build_ddtree_payloads_from_topk",
     "build_padded_parent_ids",
+    "builder_supports_tree_mask",
     "compaction_pairs",
     "full_parent_ids_from_payload",
     "greedy_sample_from_compact_logits",
     "greedy_sample_from_compact_top_tokens",
+    "greedy_accept",
+    "greedy_accept_batch",
     "greedy_tree_walk",
     "greedy_verify_payload_from_compact_logits",
     "greedy_verify_payload_from_compact_top_tokens",
@@ -104,6 +121,7 @@ __all__ = [
     "metadata_from_payload",
     "num_accepted_tokens",
     "payload_from_tree",
+    "plan_parent_rows",
     "plan_tree_rows",
     "tree_from_payload",
     "validate_accepted_path",

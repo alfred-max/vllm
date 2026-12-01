@@ -448,6 +448,117 @@ This is exactly why the reference fork changes `DraftTokenIds` (outputs),
 propose -> worker -> scheduler -> runner, and the scheduler has to schedule the
 tree's nodes.
 
+### Row-layout check (done)
+
+Before wiring tree rows into the batch, `_check_ddtree_row_layout` confirms the
+assumption the wiring rests on: that a request's target rows are already
+``[anchor, draft_0, ..., draft_{k-1}]`` at positions ``[p, p+1, ...]``, which is
+`plan_tree_rows`' layout for a flat tree.
+
+It runs once, compares against the real `input_ids` and `positions` of the first
+decode step that has payloads, and changes no tensor. A flat tree must match on
+both positions and tokens; a branched tree is only counted, because its siblings
+share a position and therefore *need* overriding -- reporting that count is the
+evidence that the override is required.
+
+This is worth doing separately: if the assumption were wrong, every later step
+(substitute tokens, override positions, mask, compaction) would be built on a
+layout that does not exist.
+
+### Tree attention (done for flex attention)
+
+The mask seam exists: `FlexAttentionMetadata.logical_mask_mod` is a pluggable
+`mask_mod`, and `get_paged_mask_mod` composes it with the paged-KV validity
+check. So the tree mask is a mask composition, not a new kernel.
+
+`ddtree_logical_mask` replaces the causal mask for tree rows with ancestor-only
+visibility:
+
+* the committed prefix is always visible;
+* the anchor row is visible (it holds the last committed token);
+* the row itself is visible;
+* plus the parent chain, walked for a fixed `max_tree_slots` steps.
+
+Every other row keeps the causal mask, so a batch can mix tree and flat requests.
+Two metadata fields carry it: `ddtree_parent_ids` (`[num_reqs, max_tree_slots]`,
+slot 0 is the anchor, `-1` means "prefix only") and `ddtree_num_tree_tokens`.
+`FlexAttentionMetadataBuilder.build` accepts them and converts the CPU node
+counts on the device stream.
+
+`plan_parent_rows` turns a row plan into that pair of arrays: slot 0 is the
+anchor, slot `i >= 1` is tree node `i - 1`, and a value of `0` means "my parent
+is the anchor row". Requests without a payload report 0 tree nodes, so a mixed
+batch keeps its causal rows.
+
+The cost of this choice: DDTree verification **requires flex attention as the
+target's attention backend**. That is a real deployment constraint, not a
+footnote -- with flashinfer or flash_attn the tree would be verified as a chain.
+
+Before anything is enabled, `_check_ddtree_row_layout` also reports, for the
+first branched request, the positions the plan wants against the ones the batch
+has, plus the parent slots. That is the last cheap confirmation that the tree
+shape is right before it starts changing numbers.
+
+
+
+### Tree acceptance (done)
+
+`ddtree/accept.py` decides which draft nodes survive, given the target's argmax
+token at every verifier row. It is the tree counterpart of prefix matching: the
+answer is a path, not a length.
+
+`greedy_accept` is the specification: build `(parent row, token) -> child row`,
+start at the anchor, and follow the child the target proposes until it proposes
+something no child carries -- that token is the bonus. `greedy_accept_batch` runs
+it for a mixed batch; a request without a payload degenerates to prefix matching,
+because a chain is a tree with one child per depth.
+
+`accepted_depth` is the batched tensor version for a GPU step: `match[slot]` is
+whether the target's argmax at slot's parent equals slot's token, and a fixed
+`max_slots`-step propagation from the anchor leaves alive exactly the nodes whose
+whole ancestry matched. The fixed step count keeps it graph-safe.
+
+Two index conventions meet here and must not be mixed:
+
+* payload node indices (what `greedy_accept` returns, and what
+  `DDTreeAcceptance` and `compaction_pairs` use);
+* root-inclusive row numbers (what `ddtree.verify` returns, where the root is
+  node 0).
+
+They differ by one, and the cross-check test asserts the relation explicitly
+(`ours + 1 == theirs[1:]`) rather than leaving it implicit.
+
+
+
+### Enabling tree verification (env flag, flat trees only)
+
+`VLLM_DDTREE_VERIFY_TREE=1` turns the mask path on. It is read once at runner
+construction and defaults off, so `method="dflash_ddtree"` stays a no-op unless
+asked.
+
+`ddtree/attn.py` supplies the parent rows through the existing
+`model_specific_attn_metadata.get_extra_attn_kwargs` protocol rather than widening
+`build_attn_metadata`. `builder_supports_tree_mask` duck-types the builder on its
+`build` signature, so a backend without tree support receives `{}` and is
+unchanged -- which also means enabling the flag with a non-flex backend silently
+verifies a tree as a chain. Do not enable it without `--attention-backend
+FLEX_ATTENTION`.
+
+Only a **flat** tree is accepted: `_build_ddtree_attn_metadata` raises
+`NotImplementedError` for a branched one, because the tree-aware sampler and KV
+compaction are not wired. That is deliberate -- a branched tree verified as a
+chain would produce wrong tokens with no other symptom.
+
+Why a flat tree is still a real test: its accepted semantics are identical to the
+chain path, and its ancestor-only mask is exactly the causal mask (a chain has one
+child per depth). So enabling the flag with
+`--speculative-config '{"method":"dflash_ddtree","num_speculative_tokens":4,
+"ddtree_budget":4,"ddtree_top_k":1,"ddtree_chain_seed":true}'` must leave the
+output **token for token unchanged** while exercising the metadata bridge, the
+parent-row construction, and the flex mask composition end to end.
+
+
+
 ### Remaining work, in order
 
 1. **Payload plumbing** (`vllm/v1/outputs.py` `DraftTokenIds`, `gpu_worker.py`,
@@ -455,12 +566,9 @@ tree's nodes.
    see "Payload plumbing" below.
 2. **Scheduler row budget**: schedule ``max(num_speculative_tokens, ddtree_budget)``
    spec rows for DDTree requests, and hand the runner the tree's node tokens.
-3. **Tree attention** (the hard part): none of this tree's backends express an
-   ancestor-only mask. `make_prefill_tree_attention_mask` is the eager oracle and
-   `visibility_pairs`/`ancestor_rows` describe the mask set a real backend must
-   implement. Either a backend that accepts a per-row mask (flex attention with a
-   block mask is the closest) or a small Triton correction kernel, which is what
-   the reference fork did for Flash-V100.
+3. **Tree attention** (`vllm/v1/attention/backends/flex_attention.py`) -- backend
+   support done, see "Tree attention" below. Wiring from the runner is still
+   missing.
 4. **Row wiring in `model_runner.py`**: build the plan where
    `scheduler_output.scheduled_spec_decode_tokens` is read, override `positions`
    per row, attach parent rows to the attention metadata.
