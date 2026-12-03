@@ -1191,10 +1191,43 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 raise ValueError(
                     "ddtree_parent_ids requires ddtree_num_tree_tokens_cpu"
                 )
-            if ddtree_parent_ids.ndim != 2 or ddtree_parent_ids.shape[0] != num_reqs:
+            if ddtree_parent_ids.ndim != 2:
                 raise ValueError(
-                    "ddtree_parent_ids must be [num_reqs, max_tree_slots], got "
-                    f"{tuple(ddtree_parent_ids.shape)} for {num_reqs} request(s)"
+                    "ddtree_parent_ids must be 2-D, got "
+                    f"{tuple(ddtree_parent_ids.shape)}"
+                )
+            if ddtree_parent_ids.shape[0] > num_reqs:
+                raise ValueError(
+                    "ddtree_parent_ids has more rows than the batch: got "
+                    f"{ddtree_parent_ids.shape[0]} for {num_reqs} request(s)"
+                )
+            if ddtree_parent_ids.shape[0] < num_reqs:
+                # The table was built for the real batch while this metadata is
+                # built for a padded shape (a dummy run or a capture batch). Pad
+                # with "no tree" rows: those requests keep their causal mask.
+                missing = num_reqs - ddtree_parent_ids.shape[0]
+                device = ddtree_parent_ids.device
+                ddtree_parent_ids = torch.cat(
+                    (
+                        ddtree_parent_ids,
+                        torch.full(
+                            (missing, ddtree_parent_ids.shape[1]),
+                            -1,
+                            dtype=ddtree_parent_ids.dtype,
+                            device=device,
+                        ),
+                    ),
+                    dim=0,
+                )
+                ddtree_num_tree_tokens_cpu = torch.cat(
+                    (
+                        ddtree_num_tree_tokens_cpu,
+                        torch.zeros(
+                            missing,
+                            dtype=ddtree_num_tree_tokens_cpu.dtype,
+                        ),
+                    ),
+                    dim=0,
                 )
             if (
                 ddtree_num_tree_tokens_cpu.ndim != 1
