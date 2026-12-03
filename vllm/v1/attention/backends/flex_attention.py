@@ -1209,6 +1209,24 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 ddtree_parent_ids.device,
                 non_blocking=True,
             )
+            # The mask is evaluated inside a CUDA pointwise subgraph, so both
+            # tables must live on the graph's device. A host tensor there cannot
+            # be lowered (Inductor refuses to create a buffer while lowering a
+            # pointwise subgraph). `parent_ids` arrives from the runner as host
+            # data, so take the device from the batch's own blocks rather than
+            # from the tensor itself.
+            mask_device = block_table_tensor.device
+            ddtree_parent_ids = ddtree_parent_ids.to(
+                mask_device, non_blocking=True
+            )
+            ddtree_num_tree_tokens = ddtree_num_tree_tokens.to(
+                mask_device, non_blocking=True
+            )
+            if ddtree_parent_ids.device != mask_device:
+                raise RuntimeError(
+                    "DDTree parent rows must be on the batch device, got "
+                    f"{ddtree_parent_ids.device} for {mask_device}"
+                )
 
         out = self._make_metadata(
             causal=common_attn_metadata.causal,

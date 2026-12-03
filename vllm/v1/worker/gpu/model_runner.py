@@ -18,7 +18,6 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
-import os
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -341,7 +340,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_row_layout_checked = False
         # Off by default: enabling it changes what the target verifies, so it is
         # an explicit opt-in rather than a side effect of the method name.
-        self._ddtree_verify_tree = os.getenv("VLLM_DDTREE_VERIFY_TREE", "0") == "1"
+        self._ddtree_verify_tree = envs.VLLM_DDTREE_VERIFY_TREE
         self._ddtree_attn_metadata = None
         self._ddtree_verify_reported = False
 
