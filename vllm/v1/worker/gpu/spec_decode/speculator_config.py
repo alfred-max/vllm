@@ -382,6 +382,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dflash_ddtree": _builtin("dflash.config", "DFlashDDTreeSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
+    "dspark_ddtree": _builtin("dspark.config", "DSparkDDTreeSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
 }
 

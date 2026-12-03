@@ -344,6 +344,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_attn_metadata = None
         self._ddtree_verify_reported = False
         self._ddtree_skip_reported = False
+        self._ddtree_flat_reported = False
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -2743,6 +2744,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         counts: list[int] = []
         width = 1
         skipped = 0
+        used_any = False
+        all_flat_and_used = False
         for index, req_id in enumerate(req_ids):
             payload = self._ddtree_active.get(req_id)
             if payload is None:
@@ -2773,6 +2776,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             rows.append(parents)
             counts.append(payload.num_tree_nodes)
             width = max(width, len(parents))
+            if not used_any:
+                used_any = True
+                all_flat_and_used = payload.is_flat_chain()
+            else:
+                all_flat_and_used = all_flat_and_used and payload.is_flat_chain()
 
         if not any(counts):
             # No request could be verified as a tree this step.
@@ -2782,6 +2790,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     "DDTree: %d request(s) had too few rows for their tree this "
                     "step and were verified as a chain instead.",
                     skipped,
+                )
+            return None
+
+        if all_flat_and_used:
+            # A flat tree's ancestor-visible set is exactly the causal mask: one
+            # child per depth means the parent chain is 1..q_rel-1, so adding the
+            # anchor and the prefix gives 0..q_rel. Substituting a mask here would
+            # recompute an identity, and a bug in that recomputation silently
+            # corrupts every draft row. So a flat tree keeps the causal mask; the
+            # tree mask is only needed once a branch exists.
+            if not self._ddtree_flat_reported:
+                self._ddtree_flat_reported = True
+                logger.info(
+                    "DDTree: every tree this step is flat, so the causal mask is "
+                    "already exact; skipping the tree mask. Parent rows would be "
+                    "%s (slot 0 is the anchor).",
+                    list(rows[0]) if rows else [],
                 )
             return None
 

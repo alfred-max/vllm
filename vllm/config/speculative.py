@@ -106,7 +106,7 @@ MTPModelTypes = Literal[
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash", "dflash_ddtree"]
-DSparkModelTypes = Literal["dspark"]
+DSparkModelTypes = Literal["dspark", "dspark_ddtree"]
 DDTreeTreeMode = Literal["best_first", "root_leaf", "spine_leaf"]
 EagleModelTypes = Literal[
     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes

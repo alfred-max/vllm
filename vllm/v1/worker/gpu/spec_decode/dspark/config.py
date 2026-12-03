@@ -204,3 +204,25 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                 f"DCP={dcp_size}, PCP={pcp_size}."
             )
         return super().pcp_unsupported_reason(parallel_config)
+
+
+class DSparkDDTreeSpeculatorConfig(DSparkSpeculatorConfig):
+    """DSpark drafter that drafts a DDTree on top of its own sampling.
+
+    Everything DSpark defines is inherited: the sequential Markov chain, the
+    confidence head, the draft vocabulary handling. DDTree only records per-step
+    top-k candidates and turns them into tree payloads, so the drafts themselves
+    are unchanged. That matters: driving this checkpoint through the DFlash
+    drafter instead measured ~0% acceptance.
+    """
+
+    base_method = "dspark_ddtree"
+    speculator_class = (
+        "vllm.v1.worker.gpu.spec_decode.dspark.ddtree_speculator."
+        "DSparkDDTreeSpeculator"
+    )
+
+    @classmethod
+    def matches(cls, spec: "SpeculativeConfig") -> bool:
+        # DDTree is opt-in by `method`; a DSpark checkpoint must not select it.
+        return False
