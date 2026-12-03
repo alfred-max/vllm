@@ -343,6 +343,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_verify_tree = envs.VLLM_DDTREE_VERIFY_TREE
         self._ddtree_attn_metadata = None
         self._ddtree_verify_reported = False
+        self._ddtree_skip_reported = False
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -2719,7 +2720,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self,
         req_ids: list[str],
         query_start_loc_np: np.ndarray,
-    ) -> "DDTreeAttnMetadata":
+    ) -> "DDTreeAttnMetadata | None":
         """Parent rows for the trees this batch verifies.
 
         Runs on the host with no device sync: the payloads are already in this
@@ -2741,6 +2742,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         rows: list[tuple[int, ...]] = []
         counts: list[int] = []
         width = 1
+        skipped = 0
         for index, req_id in enumerate(req_ids):
             payload = self._ddtree_active.get(req_id)
             if payload is None:
@@ -2759,14 +2761,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             start = int(query_start_loc_np[index])
             end = int(query_start_loc_np[index + 1])
             if end - start < 1 + payload.num_tree_nodes:
-                raise RuntimeError(
-                    f"request {req_id} has {end - start} row(s) but its tree "
-                    f"needs {1 + payload.num_tree_nodes}"
-                )
+                # This step scheduled fewer rows than the tree covers: a warmup
+                # or skip-drafts step, or dynamic SD dropping k. There is nothing
+                # to verify the tree against, so this request falls back to chain
+                # verification instead of failing the whole step.
+                rows.append(())
+                counts.append(0)
+                skipped += 1
+                continue
             parents = full_parent_ids_from_payload(payload)
             rows.append(parents)
             counts.append(payload.num_tree_nodes)
             width = max(width, len(parents))
+
+        if not any(counts):
+            # No request could be verified as a tree this step.
+            if skipped and not self._ddtree_skip_reported:
+                self._ddtree_skip_reported = True
+                logger.info(
+                    "DDTree: %d request(s) had too few rows for their tree this "
+                    "step and were verified as a chain instead.",
+                    skipped,
+                )
+            return None
 
         padded = [row + (-1,) * (width - len(row)) for row in rows]
         metadata = DDTreeAttnMetadata(
