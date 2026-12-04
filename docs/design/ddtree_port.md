@@ -3,6 +3,36 @@
 This note records porting DDTree from the `1Cat-vLLM` fork into this tree, what
 each change does and why, and what is deliberately not ported yet.
 
+## Which drafter DDTree rides (measured)
+
+DDTree is mounted on **DSparkSpeculator** (`method="dspark_ddtree"`), not on the
+DFlash drafter. Two measurements decided it, on a DSpark-architecture checkpoint
+whose Markov and confidence heads are switched off:
+
+| drafter | acceptance | mean acceptance length |
+| --- | --- | --- |
+| DSparkSpeculator (`dspark`) | 65.7% | 3.63 |
+| DSparkSpeculator + DDTree, flat tree | 74.0% | 3.96 |
+| DFlashSpeculator (`dflash`) | ~0% | 1.00 |
+
+The DFlash drafter produced drafts the target rejected, so the earlier
+"DFlash speculator on an inert-head DSpark checkpoint" reasoning was wrong in
+practice even though each individual step of it checked out (zero Markov bias,
+no draft-to-target remap, equivalent logits accessor). Static equivalence of the
+pieces did not add up to an equivalent drafter. The DFlash DDTree variant and the
+`accepts_declared_config` relaxation that admitted it are removed; the module that
+held it is now an empty tombstone explaining why.
+
+DDTree on DSpark captures candidates in `_sample_logits`, where each step's logits
+are already in target vocabulary and already carry the Markov bias. That needs no
+eager forcing and no graph surgery, unlike the DFlash variant.
+
+**Caveat for branched trees on DSpark.** DSpark samples sequentially, so a step's
+distribution is conditioned on the token before it. The captured top-k are
+therefore conditioned on the top-1 prefix, which is exact for a flat chain and an
+approximation for a branch (a sibling's Markov bias would depend on a different
+predecessor). That is a property of the drafter, not a bug in the tree code.
+
 ## What DDTree is
 
 DFlash-style parallel drafting predicts one token distribution per depth in a

@@ -83,21 +83,6 @@ class SpeculatorConfig:
         return cls
 
     @classmethod
-    def accepts_declared_config(
-        cls, spec: "SpeculativeConfig", declared_cls: type["SpeculatorConfig"]
-    ) -> bool:
-        """Whether this speculator may run on a checkpoint that declares
-        `declared_cls`, when it does not subclass it.
-
-        Subclassing covers the normal case of specializing the declared
-        speculator. This hook covers the other one: a declared speculator whose
-        extra machinery is inert for this checkpoint, so the checkpoint is
-        really the simpler kind. It must be a narrow, provable predicate -- never
-        an "anything goes" escape from the declared-checkpoint check.
-        """
-        return False
-
-    @classmethod
     def default_model(cls, spec: "SpeculativeConfig") -> str | None:
         """The `model` to use when it isn't given."""
         return cls.base_method
@@ -380,7 +365,6 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "eagle3": _builtin("eagle.config", "Eagle3SpeculatorConfig"),
     "mtp": _builtin("mtp.config", "MTPSpeculatorConfig"),
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
-    "dflash_ddtree": _builtin("dflash.config", "DFlashDDTreeSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dspark_ddtree": _builtin("dspark.config", "DSparkDDTreeSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
@@ -516,27 +500,7 @@ def _resolve_checkpoint_config_class(
     """
     declared_cls = _get_draft_declared_config_class(spec_config)
     if spec_config.method is not None:
-        # A method may *specialize* the checkpoint's speculator without switching
-        # to a different one. Two ways that is provable:
-        # - the configured config subclasses the declared one (`dflash_ddtree`
-        #   runs the same DFlash drafter and only changes verification topology);
-        # - the configured config vouches for an inert declared specialization
-        #   (`accepts_declared_config`, e.g. a DFlash-derived checkpoint whose
-        #   extra heads are switched off).
-        specializes_declared = (
-            declared_cls is not None
-            and isinstance(configured_cls, type)
-            and issubclass(configured_cls, declared_cls)
-        ) or (
-            declared_cls is not None
-            and isinstance(configured_cls, type)
-            and configured_cls.accepts_declared_config(spec_config, declared_cls)
-        )
-        if (
-            declared_cls is not None
-            and declared_cls.base_method != spec_config.method
-            and not specializes_declared
-        ):
+        if declared_cls is not None and declared_cls.base_method != spec_config.method:
             draft = spec_config.draft_model_config
             declared = declared_cls.base_method
             requested = spec_config.custom_method or spec_config.method

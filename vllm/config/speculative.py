@@ -105,7 +105,7 @@ MTPModelTypes = Literal[
     "glm5_next_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
-DFlashModelTypes = Literal["dflash", "dflash_ddtree"]
+DFlashModelTypes = Literal["dflash"]
 DSparkModelTypes = Literal["dspark", "dspark_ddtree"]
 DDTreeTreeMode = Literal["best_first", "root_leaf", "spine_leaf"]
 EagleModelTypes = Literal[
@@ -713,7 +713,7 @@ class SpeculativeConfig:
 
     ddtree_budget: int | None = Field(default=None, ge=1)
     """Total non-root draft-tree nodes verified per step with
-    `method="dflash_ddtree"`. Unset uses `num_speculative_tokens`, which is the
+    `method="dspark_ddtree"`. Unset uses `num_speculative_tokens`, which is the
     flat-chain shape. Only used by the DDTree drafter."""
 
     ddtree_top_k: int | None = Field(default=None, ge=1)
@@ -2098,9 +2098,13 @@ class SpeculativeConfig:
         """
         return self.speculator_config.max_num_new_slots_for_drafting
 
-    def use_dflash_ddtree(self) -> bool:
-        """Whether `method="dflash_ddtree"` selected the DDTree drafter."""
-        return self.method == "dflash_ddtree"
+    def use_dspark_ddtree(self) -> bool:
+        """Whether `method="dspark_ddtree"` selected the DDTree drafter.
+
+        DDTree rides the DSpark drafter: driving this checkpoint through the
+        DFlash drafter measured ~0% acceptance, while DSpark accepts ~66-74%.
+        """
+        return self.method == "dspark_ddtree"
 
     def ddtree_resolved_budget(self) -> int:
         """Non-root draft-tree nodes verified per step.
@@ -2124,7 +2128,7 @@ class SpeculativeConfig:
 
     def use_ddtree_tree_verify(self) -> bool:
         """Whether DDTree payloads are built and tree-verified this run."""
-        return self.use_dflash_ddtree() and not self.ddtree_disable_tree_verify
+        return self.use_dspark_ddtree() and not self.ddtree_disable_tree_verify
 
     def use_dspark(self) -> bool:
         return self.method == "dspark"
