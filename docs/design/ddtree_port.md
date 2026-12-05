@@ -554,18 +554,31 @@ visibility:
 * the committed prefix is always visible;
 * the anchor row is visible (it holds the last committed token);
 * the row itself is visible;
-* plus the parent chain, walked for a fixed `max_tree_slots` steps.
+* plus that row's ancestors.
 
 Every other row keeps the causal mask, so a batch can mix tree and flat requests.
-Two metadata fields carry it: `ddtree_parent_ids` (`[num_reqs, max_tree_slots]`,
-slot 0 is the anchor, `-1` means "prefix only") and `ddtree_num_tree_tokens`.
-`FlexAttentionMetadataBuilder.build` accepts them and converts the CPU node
-counts on the device stream.
+Two metadata fields carry it: `ddtree_visible_bits` (`[num_reqs,
+max_tree_slots]` int64; bit `k` of slot `s` is set when slot `s`'s query may read
+slot `k`, slot 0 being the anchor) and `ddtree_num_tree_tokens`.
+`FlexAttentionMetadataBuilder.build` accepts them and moves them to the batch
+device.
 
-`plan_parent_rows` turns a row plan into that pair of arrays: slot 0 is the
-anchor, slot `i >= 1` is tree node `i - 1`, and a value of `0` means "my parent
-is the anchor row". Requests without a payload report 0 tree nodes, so a mixed
-batch keeps its causal rows.
+**Why a bitset table and not the parent rows.** The first version passed
+`ddtree_parent_ids` and walked the parent chain inside the mask, for a fixed
+`max_tree_slots` steps. That is a gather whose index depends on the previous
+gather, inside the mask subgraph that flex attention compiles into a pointwise
+kernel -- and it failed to compile, with `RecursionError: maximum recursion depth
+exceeded` from Inductor. A visibility table turns the whole walk into **one**
+gather plus shifts, and its indices are clamped to the table width, so
+Inductor can see they are bounded; that is the same shape as the
+`physical_to_logical[q_req, block]` lookup the mask already relies on.
+`plan_visible_bits` builds the table host-side, from the same parent rows the
+tests and logs describe.
+
+`plan_parent_rows` describes the tree: slot 0 is the anchor, slot `i >= 1` is tree
+node `i - 1`, and a value of `0` means "my parent is the anchor row". A request
+without a payload reports 0 tree nodes, so a mixed batch keeps its causal rows and
+the table only needs one 64-bit word per slot.
 
 The cost of this choice: DDTree verification **requires flex attention as the
 target's attention backend**. That is a real deployment constraint, not a

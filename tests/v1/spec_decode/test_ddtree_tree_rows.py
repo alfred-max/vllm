@@ -23,6 +23,7 @@ from vllm.v1.spec_decode.ddtree.tree_rows import (
     plan_parent_rows,
     plan_tree_rows,
     plan_verify_step,
+    plan_visible_bits,
     visibility_pairs,
 )
 
@@ -144,6 +145,73 @@ def test_plan_parent_rows_without_a_tree() -> None:
 
     assert slots == ((-1,),)
     assert counts == (0,)
+
+
+def test_visible_bits_for_a_branched_tree() -> None:
+    plan = plan_tree_rows(
+        payloads=[_branched_payload()],
+        anchor_token_ids=[100],
+        anchor_positions=[5],
+    )
+
+    # Slots: 0 anchor, 1 = 11, 2 = 12 (a root child), 3 = 21 (a child of 11).
+    bits = plan_visible_bits(plan)
+
+    assert bits == ((0b0001, 0b0011, 0b0101, 0b1011),)
+    # Bit 2 is 12's slot and must not be set for 21's row: that is the sibling
+    # leakage the causal mask would allow.
+    assert bits[0][3] & (1 << 2) == 0
+    assert bits[0][3] & (1 << 1) != 0
+
+
+def test_visible_bits_match_ancestor_only_visibility() -> None:
+    branched = plan_tree_rows(
+        payloads=[_branched_payload()],
+        anchor_token_ids=[100],
+        anchor_positions=[5],
+    )
+    chain = plan_tree_rows(
+        payloads=[_chain_payload()],
+        anchor_token_ids=[100],
+        anchor_positions=[5],
+    )
+
+    for plan in (branched, chain):
+        (bits,) = plan_visible_bits(plan)
+        anchor = plan.anchor_row(0)
+        for row in plan.request_rows(0):
+            slot = row - anchor
+            readable = {0, slot}
+            readable.update(ancestor - anchor for ancestor in ancestor_rows(plan, row))
+            expected = 0
+            for readable_slot in readable:
+                expected |= 1 << readable_slot
+            assert bits[slot] == expected
+
+
+def test_visible_bits_pad_a_mixed_batch() -> None:
+    plan = plan_tree_rows(
+        payloads=[_branched_payload(), None],
+        anchor_token_ids=[100, 200],
+        anchor_positions=[5, 40],
+        chain_token_ids=[None, (41, 42)],
+    )
+
+    bits = plan_visible_bits(plan)
+
+    assert len(bits[0]) == len(bits[1]) == 4
+    # A request without a tree is never read as a tree row (its count is 0), so
+    # its padded table is unused.
+    assert bits[1] == (0, 0, 0, 0)
+
+
+def test_verify_step_exposes_visible_bits() -> None:
+    step = _verify_step(
+        ["r0"], {"r0": _branched_payload()}, [4], [[11, 12, 21]], [100]
+    )
+
+    assert step.visible_bits == ((0b0001, 0b0011, 0b0101, 0b1011),)
+    assert len(step.visible_bits[0]) == len(step.parent_ids[0])
 
 
 def test_visibility_excludes_siblings() -> None:

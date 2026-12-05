@@ -336,7 +336,7 @@ def ddtree_logical_mask(
     logical_q_idx: torch.Tensor,
     logical_kv_idx: torch.Tensor,
     decode_offset: torch.Tensor,
-    parent_ids: torch.Tensor,
+    visible_bits: torch.Tensor,
     num_tree_tokens: torch.Tensor,
 ) -> torch.Tensor:
     """Apply DDTree ancestor visibility to logical FlexAttention indices.
@@ -352,8 +352,8 @@ def ddtree_logical_mask(
         logical_q_idx: Logical query positions.
         logical_kv_idx: Logical key positions.
         decode_offset: First row of each request's verification block.
-        parent_ids: `[num_reqs, max_tree_slots]`; slot 0 is the anchor, a
-            non-negative value is the parent slot, `-1` reads only the prefix.
+        visible_bits: `[num_reqs, max_tree_slots]` int64; bit `k` of slot `s` is
+            set when slot `s`'s query may read slot `k`. Slot 0 is the anchor.
         num_tree_tokens: `[num_reqs]`; tree nodes per request, 0 for a flat row.
 
     Returns:
@@ -361,7 +361,7 @@ def ddtree_logical_mask(
         rows.
     """
 
-    max_tree_slots = parent_ids.shape[1]
+    max_tree_slots = visible_bits.shape[1]
     tree_start = decode_offset[q_req]
     q_rel = logical_q_idx - tree_start
     kv_rel = logical_kv_idx - tree_start
@@ -369,16 +369,16 @@ def ddtree_logical_mask(
     # Row 0 of the block is the anchor, which keeps the causal mask.
     is_tree_node_query = (q_tree_len > 0) & (q_rel > 0) & (q_rel <= q_tree_len)
 
-    # The committed prefix, the anchor row, and the row itself.
-    visible = (logical_kv_idx < tree_start) | (kv_rel == 0) | (kv_rel == q_rel)
-    # Walk up the parent chain. Bounded by the table width, so this is a fixed
-    # number of steps rather than a data-dependent loop.
-    ancestor = torch.clamp(q_rel, min=0, max=max_tree_slots - 1).to(torch.long)
-    for _ in range(max_tree_slots):
-        parent = parent_ids[q_req, ancestor]
-        parent = torch.where(parent < 0, torch.zeros_like(parent), parent)
-        visible = visible | (kv_rel == parent)
-        ancestor = torch.clamp(parent, min=0, max=max_tree_slots - 1).to(torch.long)
+    # One table lookup decides visibility, and the table itself is a bitset of
+    # the slots a query may read. Walking the parent chain here would put a chain
+    # of gathers whose indices depend on earlier gathers inside the compiled mask
+    # subgraph -- slower, and it is not something Inductor can lower pointwise.
+    q_slot = torch.clamp(q_rel, min=0, max=max_tree_slots - 1).to(torch.long)
+    kv_slot = torch.clamp(kv_rel, min=0, max=max_tree_slots - 1).to(torch.long)
+    bits = visible_bits[q_req, q_slot]
+    visible = ((bits >> kv_slot) & 1) != 0
+    # The committed prefix is always visible; the bitset covers batch rows only.
+    visible = visible | (logical_kv_idx < tree_start)
 
     return torch.where(is_tree_node_query, visible, base_mask)
 
@@ -452,10 +452,11 @@ class FlexAttentionMetadata:
     kv_block_size: int = 16
     transformed_score_mod: _score_mod_signature | None = None
     sliding_window: int | None = None
-    # DDTree tree verification: per-request parent slots (`[num_reqs,
-    # max_tree_slots]`, slot 0 is the anchor) and the number of tree nodes. Both
-    # None for ordinary batches, which keeps the causal mask.
-    ddtree_parent_ids: torch.Tensor | None = None
+    # DDTree tree verification: per-request slots each query row may read
+    # (`[num_reqs, max_tree_slots]` int64 bitsets, slot 0 is the anchor) and the
+    # number of tree nodes. Both None for ordinary batches, which keeps the
+    # causal mask.
+    ddtree_visible_bits: torch.Tensor | None = None
     ddtree_num_tree_tokens: torch.Tensor | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
     block_sparsity_hint: BlockSparsityHint | None = None
@@ -535,7 +536,7 @@ class FlexAttentionMetadata:
                 b, h, logical_q_idx, logical_kv_idx
             )
             if (
-                self.ddtree_parent_ids is not None
+                self.ddtree_visible_bits is not None
                 and self.ddtree_num_tree_tokens is not None
             ):
                 # Tree rows replace the causal mask with ancestor-only
@@ -546,7 +547,7 @@ class FlexAttentionMetadata:
                     logical_q_idx=logical_q_idx,
                     logical_kv_idx=logical_kv_idx,
                     decode_offset=self.decode_offset,
-                    parent_ids=self.ddtree_parent_ids,
+                    visible_bits=self.ddtree_visible_bits,
                     num_tree_tokens=self.ddtree_num_tree_tokens,
                 )
             return is_valid & base_mask
@@ -1095,7 +1096,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-        ddtree_parent_ids: torch.Tensor | None = None,
+        ddtree_visible_bits: torch.Tensor | None = None,
         ddtree_num_tree_tokens_cpu: torch.Tensor | None = None,
     ) -> FlexAttentionMetadata:
         num_reqs = common_attn_metadata.num_reqs
@@ -1186,34 +1187,44 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             sliding_window = self.sliding_window
 
         ddtree_num_tree_tokens = None
-        if ddtree_parent_ids is not None:
+        if ddtree_visible_bits is not None:
             if ddtree_num_tree_tokens_cpu is None:
                 raise ValueError(
-                    "ddtree_parent_ids requires ddtree_num_tree_tokens_cpu"
+                    "ddtree_visible_bits requires ddtree_num_tree_tokens_cpu"
                 )
-            if ddtree_parent_ids.ndim != 2:
+            if ddtree_visible_bits.ndim != 2:
                 raise ValueError(
-                    "ddtree_parent_ids must be 2-D, got "
-                    f"{tuple(ddtree_parent_ids.shape)}"
+                    "ddtree_visible_bits must be 2-D, got "
+                    f"{tuple(ddtree_visible_bits.shape)}"
                 )
-            if ddtree_parent_ids.shape[0] > num_reqs:
+            if ddtree_visible_bits.shape[1] > 64:
                 raise ValueError(
-                    "ddtree_parent_ids has more rows than the batch: got "
-                    f"{ddtree_parent_ids.shape[0]} for {num_reqs} request(s)"
+                    "ddtree_visible_bits stores one 64-bit mask per slot, so a "
+                    f"tree may hold at most 64 slots; got "
+                    f"{ddtree_visible_bits.shape[1]}"
                 )
-            if ddtree_parent_ids.shape[0] < num_reqs:
+            if ddtree_visible_bits.dtype != torch.int64:
+                raise ValueError(
+                    "ddtree_visible_bits must be int64, got "
+                    f"{ddtree_visible_bits.dtype}"
+                )
+            if ddtree_visible_bits.shape[0] > num_reqs:
+                raise ValueError(
+                    "ddtree_visible_bits has more rows than the batch: got "
+                    f"{ddtree_visible_bits.shape[0]} for {num_reqs} request(s)"
+                )
+            if ddtree_visible_bits.shape[0] < num_reqs:
                 # The table was built for the real batch while this metadata is
                 # built for a padded shape (a dummy run or a capture batch). Pad
                 # with "no tree" rows: those requests keep their causal mask.
-                missing = num_reqs - ddtree_parent_ids.shape[0]
-                device = ddtree_parent_ids.device
-                ddtree_parent_ids = torch.cat(
+                missing = num_reqs - ddtree_visible_bits.shape[0]
+                device = ddtree_visible_bits.device
+                ddtree_visible_bits = torch.cat(
                     (
-                        ddtree_parent_ids,
-                        torch.full(
-                            (missing, ddtree_parent_ids.shape[1]),
-                            -1,
-                            dtype=ddtree_parent_ids.dtype,
+                        ddtree_visible_bits,
+                        torch.zeros(
+                            (missing, ddtree_visible_bits.shape[1]),
+                            dtype=ddtree_visible_bits.dtype,
                             device=device,
                         ),
                     ),
@@ -1239,26 +1250,26 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                     f"{num_reqs} request(s)"
                 )
             ddtree_num_tree_tokens = ddtree_num_tree_tokens_cpu.to(
-                ddtree_parent_ids.device,
+                ddtree_visible_bits.device,
                 non_blocking=True,
             )
             # The mask is evaluated inside a CUDA pointwise subgraph, so both
             # tables must live on the graph's device. A host tensor there cannot
             # be lowered (Inductor refuses to create a buffer while lowering a
-            # pointwise subgraph). `parent_ids` arrives from the runner as host
+            # pointwise subgraph). `visible_bits` arrives from the runner as host
             # data, so take the device from the batch's own blocks rather than
             # from the tensor itself.
             mask_device = block_table_tensor.device
-            ddtree_parent_ids = ddtree_parent_ids.to(
+            ddtree_visible_bits = ddtree_visible_bits.to(
                 mask_device, non_blocking=True
             )
             ddtree_num_tree_tokens = ddtree_num_tree_tokens.to(
                 mask_device, non_blocking=True
             )
-            if ddtree_parent_ids.device != mask_device:
+            if ddtree_visible_bits.device != mask_device:
                 raise RuntimeError(
-                    "DDTree parent rows must be on the batch device, got "
-                    f"{ddtree_parent_ids.device} for {mask_device}"
+                    "DDTree visibility bits must be on the batch device, got "
+                    f"{ddtree_visible_bits.device} for {mask_device}"
                 )
 
         out = self._make_metadata(
@@ -1295,7 +1306,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             mm_prefix_range=common_attn_metadata.mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
             rswa_window=self.rswa_window,
-            ddtree_parent_ids=ddtree_parent_ids,
+            ddtree_visible_bits=ddtree_visible_bits,
             ddtree_num_tree_tokens=ddtree_num_tree_tokens,
         )
 

@@ -42,6 +42,8 @@ NOT_A_TREE_NODE = -1
 # Placeholder token for a caller that plans rows without knowing the anchor's
 # token, e.g. a runner whose anchor token only exists on the device.
 UNKNOWN_ANCHOR_TOKEN = -1
+# Slots a visibility bitset can address: one per bit of the int64 the mask reads.
+MAX_VISIBLE_SLOTS = 64
 
 
 @dataclass(frozen=True)
@@ -246,8 +248,9 @@ def plan_parent_rows(
 
     Slot 0 is the request's anchor row. Slot ``i >= 1`` is tree node ``i - 1``,
     and its value is the slot of its parent, or ``-1`` when that row reads only
-    the committed prefix. This is exactly the ``(ddtree_parent_ids,
-    ddtree_num_tree_tokens)`` contract of the flex attention metadata.
+    the committed prefix. `plan_visible_bits` turns these rows into the visibility
+    table the flex attention mask reads; the parent rows themselves describe the
+    tree (and are what the tests and logs show).
 
     Args:
         plan: The row plan the batch was laid out with.
@@ -285,6 +288,59 @@ def plan_parent_rows(
     return padded, tuple(counts)
 
 
+def plan_visible_bits(plan: DDTreeRowPlan) -> tuple[tuple[int, ...], ...]:
+    """Per-request visibility tables for the tree mask, as 64-bit bitsets.
+
+    Bit ``k`` of slot ``s`` is set when slot ``s``'s query row may read slot
+    ``k``'s KV: the anchor (slot 0), its own ancestors, and itself. A request
+    without a tree gets zero rows, which the mask never reads because its
+    `num_tree_tokens` is 0.
+
+    Why a table instead of the parent rows themselves: the flex mask is compiled
+    into a pointwise subgraph, and walking a parent chain there means a gather
+    whose index depends on an earlier gather. One table lookup per (query row, key
+    row) is a single gather, keeps the mask loop-free, and is cheaper.
+
+    Args:
+        plan: The row plan the batch was laid out with.
+
+    Returns:
+        One tuple of int64-sized bitmasks per request, padded to one width.
+
+    Raises:
+        ValueError: If a request holds more slots than a 64-bit mask can address.
+    """
+
+    num_requests = len(plan.num_rows_per_request)
+    per_request: list[tuple[int, ...]] = []
+    for request in range(num_requests):
+        anchor = plan.anchor_row(request)
+        has_tree = plan.num_tree_nodes(request) > 0
+        bits: list[int] = []
+        for row in plan.request_rows(request):
+            slot = row - anchor
+            if slot >= MAX_VISIBLE_SLOTS:
+                raise ValueError(
+                    f"request {request} has {slot + 1} verifier rows; a tree mask "
+                    f"addresses at most {MAX_VISIBLE_SLOTS} slots"
+                )
+            mask = (1 << 0) | (1 << slot)
+            cursor = plan.parent_rows[row]
+            while cursor != PREFIX_PARENT_ROW and cursor >= anchor:
+                mask |= 1 << (cursor - anchor)
+                cursor = plan.parent_rows[cursor]
+            bits.append(mask if has_tree else 0)
+        per_request.append(tuple(bits))
+
+    width = max((len(bits) for bits in per_request), default=1)
+    width = max(width, 1)
+    if width > MAX_VISIBLE_SLOTS:
+        raise ValueError(
+            f"a tree mask addresses at most {MAX_VISIBLE_SLOTS} slots, got {width}"
+        )
+    return tuple(bits + (0,) * (width - len(bits)) for bits in per_request)
+
+
 def visibility_pairs(plan: DDTreeRowPlan) -> tuple[tuple[int, int], ...]:
     """``(query_row, key_row)`` pairs a tree mask must allow.
 
@@ -318,6 +374,9 @@ class DDTreeVerifyStep:
         parent_ids: `[num_reqs, 1 + max_tree_tokens]` parent slots for the tree
             mask; slot 0 is the anchor, and a request without a tree has 0 tree
             tokens, so the mask leaves its rows alone.
+        visible_bits: `[num_reqs, 1 + max_tree_tokens]` visibility bitsets, what
+            the flex mask actually reads (bit `k` of slot `s`: slot `s` may read
+            slot `k`).
         num_tree_tokens: Tree nodes per request, 0 for a chain request.
         token_overrides: ``(global row, token)`` the batch must carry instead of
             the flat chain's token.
@@ -333,6 +392,7 @@ class DDTreeVerifyStep:
     anchor_positions: tuple[int, ...]
     draft_widths: tuple[int, ...]
     parent_ids: tuple[tuple[int, ...], ...]
+    visible_bits: tuple[tuple[int, ...], ...]
     num_tree_tokens: tuple[int, ...]
     token_overrides: tuple[tuple[int, int], ...]
     position_overrides: tuple[tuple[int, int], ...]
@@ -433,6 +493,7 @@ def plan_verify_step(
         chain_token_ids=chain_token_ids,
     )
     parent_rows, counts = plan_parent_rows(plan)
+    visible_bits = plan_visible_bits(plan)
 
     token_overrides: list[tuple[int, int]] = []
     position_overrides: list[tuple[int, int]] = []
@@ -458,6 +519,7 @@ def plan_verify_step(
         anchor_positions=tuple(anchors),
         draft_widths=tuple(widths),
         parent_ids=parent_rows,
+        visible_bits=visible_bits,
         num_tree_tokens=counts,
         token_overrides=tuple(token_overrides),
         position_overrides=tuple(position_overrides),

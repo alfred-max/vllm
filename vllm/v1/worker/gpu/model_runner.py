@@ -2963,7 +2963,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if unsupported:
             raise RuntimeError(
                 "DDTree branched tree verification needs an attention backend "
-                "whose metadata builder accepts ddtree_parent_ids/"
+                "whose metadata builder accepts ddtree_visible_bits/"
                 "ddtree_num_tree_tokens_cpu (flex attention does); these target "
                 f"layers do not: {sorted(unsupported)}. Run with "
                 "--attention-backend FLEX_ATTENTION or set "
@@ -3028,14 +3028,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _build_ddtree_attn_metadata(
         self, step: "DDTreeVerifyStep"
     ) -> "DDTreeAttnMetadata | None":
-        """Parent rows the tree mask needs, or None when no tree branches."""
+        """Visibility tables the tree mask needs, or None when nothing branches."""
 
         if not step.branched:
             return None
         from vllm.v1.spec_decode.ddtree.attn import DDTreeAttnMetadata
 
         return DDTreeAttnMetadata(
-            parent_ids=torch.tensor(step.parent_ids, dtype=torch.int32),
+            visible_bits=torch.tensor(step.visible_bits, dtype=torch.int64),
             num_tree_tokens_cpu=torch.tensor(step.num_tree_tokens, dtype=torch.int32),
         )
 

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     import torch
 
 # Keyword arguments the flex attention builder accepts for a tree mask.
-_TREE_KWARGS = ("ddtree_parent_ids", "ddtree_num_tree_tokens_cpu")
+_TREE_KWARGS = ("ddtree_visible_bits", "ddtree_num_tree_tokens_cpu")
 
 # Whether a builder type accepts the tree kwargs. Keyed by type, so the
 # signature is inspected once per builder class.
@@ -53,11 +53,12 @@ def builder_supports_tree_mask(attn_metadata_builder: Any) -> bool:
 
 
 class DDTreeAttnMetadata:
-    """Supplies DDTree parent rows to a builder that can use them.
+    """Supplies DDTree visibility tables to a builder that can use them.
 
     Args:
-        parent_ids: `[num_reqs, max_slots]` int32 on the host; slot 0 is the
-            anchor row and `-1` means "reads only the committed prefix".
+        visible_bits: `[num_reqs, max_slots]` int64 on the host; bit `k` of slot
+            `s` is set when slot `s`'s query may read slot `k`. Slot 0 is the
+            anchor row.
         num_tree_tokens_cpu: `[num_reqs]` int32 on the host; tree nodes per
             request, 0 for a request without a tree.
     """
@@ -65,24 +66,24 @@ class DDTreeAttnMetadata:
     def __init__(
         self,
         *,
-        parent_ids: "torch.Tensor",
+        visible_bits: "torch.Tensor",
         num_tree_tokens_cpu: "torch.Tensor",
     ) -> None:
-        if parent_ids.ndim != 2:
+        if visible_bits.ndim != 2:
             raise ValueError(
-                f"parent_ids must be 2-D, got {tuple(parent_ids.shape)}"
+                f"visible_bits must be 2-D, got {tuple(visible_bits.shape)}"
             )
         if num_tree_tokens_cpu.ndim != 1:
             raise ValueError(
                 "num_tree_tokens_cpu must be 1-D, got "
                 f"{tuple(num_tree_tokens_cpu.shape)}"
             )
-        if parent_ids.shape[0] != num_tree_tokens_cpu.shape[0]:
+        if visible_bits.shape[0] != num_tree_tokens_cpu.shape[0]:
             raise ValueError(
-                "parent_ids and num_tree_tokens_cpu must agree on num_reqs: "
-                f"{parent_ids.shape[0]} vs {num_tree_tokens_cpu.shape[0]}"
+                "visible_bits and num_tree_tokens_cpu must agree on num_reqs: "
+                f"{visible_bits.shape[0]} vs {num_tree_tokens_cpu.shape[0]}"
             )
-        self.parent_ids = parent_ids
+        self.visible_bits = visible_bits
         self.num_tree_tokens_cpu = num_tree_tokens_cpu
 
     def get_extra_common_attn_kwargs(
@@ -96,6 +97,6 @@ class DDTreeAttnMetadata:
         if not builder_supports_tree_mask(attn_metadata_builder):
             return {}
         return {
-            "ddtree_parent_ids": self.parent_ids[:num_reqs],
+            "ddtree_visible_bits": self.visible_bits[:num_reqs],
             "ddtree_num_tree_tokens_cpu": self.num_tree_tokens_cpu[:num_reqs],
         }
