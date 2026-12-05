@@ -28,6 +28,10 @@ Run it on the machine that will serve the model (it starts real servers):
         --draft /path/to/dspark_draft \
         --max-tokens 256
 
+On a shared box, pin the run to a free card with `--gpu 1` (or `--gpu 2,3`): it
+becomes `CUDA_VISIBLE_DEVICES` for every server, and the free-memory preflight
+then inspects only those devices.
+
 Exit codes: 0 all gates passed, 1 parity mismatch, 2 a run did not exercise its
 path, 3 infrastructure failure.
 """
@@ -498,6 +502,18 @@ def _complete(
     return choice["text"], str(choice.get("finish_reason"))
 
 
+def _env_prefix(group: Group, gpus: str | None) -> dict[str, str]:
+    """Environment for one run, and what the printed command line shows."""
+
+    prefix: dict[str, str] = {}
+    if gpus:
+        prefix["CUDA_VISIBLE_DEVICES"] = gpus
+    if group.method == "dspark_ddtree":
+        prefix["VLLM_DDTREE_VERIFY_TREE"] = "1"
+        prefix["VLLM_DDTREE_TRACE"] = "1"
+    return prefix
+
+
 def _run_group(
     args: argparse.Namespace,
     group: Group,
@@ -518,11 +534,9 @@ def _run_group(
     else:
         env.pop("VLLM_DDTREE_VERIFY_TREE", None)
         env.pop("VLLM_DDTREE_TRACE", None)
-    env_prefix = {
-        key: env[key]
-        for key in ("VLLM_DDTREE_VERIFY_TREE", "VLLM_DDTREE_TRACE")
-        if key in env
-    }
+    if args.gpu:
+        env["CUDA_VISIBLE_DEVICES"] = args.gpu
+    env_prefix = _env_prefix(group, args.gpu)
 
     log_path = log_dir / f"server_{group.name}.log"
     variant = group.method
@@ -727,6 +741,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Force --max-tokens even past EOS (longer KV-compaction coverage).",
     )
     parser.add_argument(
+        "--gpu",
+        metavar="IDS",
+        default=None,
+        help="CUDA_VISIBLE_DEVICES for every server, e.g. 1 or 2,3. "
+        "Defaults to whatever the shell exposes.",
+    )
+    parser.add_argument(
         "--attention-backend", default="FLEX_ATTENTION"
     )
     parser.add_argument(
@@ -777,25 +798,37 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.budget is None:
         args.budget = args.num_speculative_tokens
+    if args.gpu is not None and not re.fullmatch(r"\d+(,\d+)*", args.gpu):
+        parser.error(
+            f"--gpu must be comma-separated GPU indices, e.g. 1 or 0,1; got "
+            f"{args.gpu!r}"
+        )
     return args
 
 
-def _preflight() -> None:
+def _preflight(gpus: str | None) -> None:
     """Warn about the two ways a fresh server silently fails to start.
 
-    This harness needs the GPU to itself, and it reports a startup failure as a
-    timeout unless the cause is visible. A GPU already holding the target model,
-    or a server already bound to vLLM's default port, are the usual reasons.
+    This harness needs the GPU it runs on to itself, and it reports a startup
+    failure as a timeout unless the cause is visible. A GPU already holding the
+    target model, or a server already bound to vLLM's default port, are the usual
+    reasons.
+
+    With `--gpu` only the selected devices are inspected: on a shared box the
+    other cards are somebody else's business.
     """
 
     if shutil.which("nvidia-smi"):
         try:
+            command = ["nvidia-smi"]
+            if gpus:
+                command += ["-i", gpus]
+            command += [
+                "--query-gpu=index,name,memory.used,memory.total",
+                "--format=csv,noheader",
+            ]
             result = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=index,name,memory.used,memory.total",
-                    "--format=csv,noheader",
-                ],
+                command,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -807,14 +840,16 @@ def _preflight() -> None:
                     continue
                 used = int(re.sub(r"[^0-9]", "", fields[2]) or 0)
                 total = int(re.sub(r"[^0-9]", "", fields[3]) or 0)
-                if total and used / total > 0.5:
+                if total and used / total > 0.2:
                     print(
                         f"  warning: GPU {fields[0]} ({fields[1]}) is already "
                         f"{100 * used / total:.0f}% used ({fields[2]} of "
-                        f"{fields[3]}); stop other servers first"
+                        f"{fields[3]}); the run needs it free"
                     )
         except (OSError, subprocess.SubprocessError):
             pass
+    else:
+        print("  note: nvidia-smi not found, skipping the GPU free-memory check")
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(1.0)
@@ -847,13 +882,9 @@ def main(argv: list[str] | None = None) -> int:
             spec = _spec_config(
                 group, args.draft, args.num_speculative_tokens, args.budget
             )
-            prefix = {}
-            if group.method == "dspark_ddtree":
-                prefix = {
-                    "VLLM_DDTREE_VERIFY_TREE": "1",
-                    "VLLM_DDTREE_TRACE": "1",
-                }
-            print(_shell(_server_command(args, spec, 8000), prefix))
+            print(
+                _shell(_server_command(args, spec, 8000), _env_prefix(group, args.gpu))
+            )
             print()
         return 0
 
@@ -861,12 +892,12 @@ def main(argv: list[str] | None = None) -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     report_path = Path(args.report) if args.report else log_dir / "report.json"
 
+    device = f" on GPU {args.gpu}" if args.gpu else ""
     print(
-        "Each group starts its own server on a free port, one at a time. Stop "
-        "any other server on this GPU first, or startup will fail for lack of "
-        "memory."
+        f"Each group starts its own server{device} on a free port, one at a "
+        "time. That GPU must be free, or startup will fail for lack of memory."
     )
-    _preflight()
+    _preflight(args.gpu)
     results: list[GroupResult] = []
     for index, group in enumerate(GROUPS):
         try:

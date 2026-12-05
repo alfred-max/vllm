@@ -18,6 +18,7 @@ from tools.ddtree_ab_parity import (
     SpecMetrics,
     TraceTotals,
     _compare,
+    _env_prefix,
     _http,
     _load_prompts,
     _parse_spec_metrics,
@@ -206,6 +207,18 @@ def test_acceptance_metrics_are_none_without_drafts() -> None:
     assert empty.acceptance_rate is None
     assert empty.acceptance_length is None
     assert empty.per_position_rates() == []
+
+
+def test_env_prefix_carries_the_gpu_and_the_ddtree_flags() -> None:
+    baseline, flat, _branched = GROUPS
+
+    assert _env_prefix(baseline, None) == {}
+    assert _env_prefix(baseline, "1") == {"CUDA_VISIBLE_DEVICES": "1"}
+    assert _env_prefix(flat, "2,3") == {
+        "CUDA_VISIBLE_DEVICES": "2,3",
+        "VLLM_DDTREE_VERIFY_TREE": "1",
+        "VLLM_DDTREE_TRACE": "1",
+    }
 
 
 class _Ok(BaseHTTPRequestHandler):
