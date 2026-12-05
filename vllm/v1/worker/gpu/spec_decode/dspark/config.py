@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.config import (
     check_draft_lm_head_quantization,
 )
+from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
@@ -226,3 +227,24 @@ class DSparkDDTreeSpeculatorConfig(DSparkSpeculatorConfig):
     def matches(cls, spec: "SpeculativeConfig") -> bool:
         # DDTree is opt-in by `method`; a DSpark checkpoint must not select it.
         return False
+
+    @classmethod
+    def accepts_declared_config(
+        cls, spec: "SpeculativeConfig", declared_cls: type[SpeculatorConfig]
+    ) -> bool:
+        """A checkpoint declaring DSpark is the checkpoint this config specializes.
+
+        DDTree replaces no DSpark behavior: `DSparkDDTreeSpeculator` subclasses
+        `DSparkSpeculator`, so the Markov chain, the confidence head and the
+        draft vocabulary all run exactly as they normally do; only the
+        verification topology differs, and a checkpoint cannot declare that. So a
+        DSpark declaration is admissible without further conditions.
+
+        A checkpoint declaring *DFlash* is not. `DSparkSpeculatorConfig` is a
+        `DFlashSpeculatorConfig` subclass, which is why this cannot be a plain
+        subclass test: that would also admit a DFlash checkpoint, and driving one
+        through the DSpark drafter measured ~0% acceptance.
+        """
+        return isinstance(declared_cls, type) and issubclass(
+            declared_cls, DSparkSpeculatorConfig
+        )

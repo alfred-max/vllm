@@ -2891,9 +2891,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampling_states = self.sampler.sampling_states
         if bool(np.any(sampling_states.temperature.np[idx_mapping_np] != 0.0)):
             return "non-greedy sampling"
-        if sampling_states.max_num_logprobs(idx_mapping_np) > 0:
+        if sampling_states.max_num_logprobs(idx_mapping_np) >= 0:
             # A tree commits tokens the sampler never sampled, so their logprobs
-            # would describe different tokens.
+            # would be gathered from a different row than the one they came from.
             return "requested logprobs"
         if bool(np.any(self.sampler.needs_logits_processing[idx_mapping_np])):
             # Penalties and top-k/top-p run inside the sampler, so its argmax

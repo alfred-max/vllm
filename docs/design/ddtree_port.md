@@ -302,6 +302,38 @@ One known gap this leaves: when a draft declares no speculator config at all,
 `_resolve_checkpoint_config_class` has nothing to check against, so any `method`
 passes. That is pre-existing behavior, not something this port changes.
 
+### 9b. Admitting a DSpark checkpoint for `dspark_ddtree` (current)
+
+Section 9's relaxation was removed with the DFlash variant, which left
+`method="dspark_ddtree"` unreachable for the checkpoints it is meant for: the
+check requires the configured method to equal the checkpoint's declared base
+method, a DSpark checkpoint declares `dspark`, and `dspark_ddtree` differs.
+Startup failed with "the draft model ... is a 'dspark' checkpoint".
+
+The fix restores the `SpeculatorConfig.accepts_declared_config` hook and overrides
+it on `DSparkDDTreeSpeculatorConfig` with the narrowest predicate that is actually
+true: accept when the checkpoint declares a **DSpark-family** config
+(`issubclass(declared_cls, DSparkSpeculatorConfig)`).
+
+Why it needs no further conditions, unlike 9a's inert-head predicate: DDTree no
+longer runs the checkpoint through a *different* drafter. `DSparkDDTreeSpeculator`
+subclasses `DSparkSpeculator`, so the Markov chain, the confidence head and the
+draft vocabulary all run exactly as they normally do; DDTree only records per-step
+top-k candidates and changes what the target verifies. Nothing in the checkpoint's
+DSpark machinery is bypassed, so there is nothing to prove inert. (9a's predicate
+was about running a DSpark checkpoint through the *DFlash* drafter, which is gone.)
+
+Why it cannot be the plain subclass test the removed version used: a DFlash
+checkpoint declares `DFlashSpeculatorConfig`, and `DSparkSpeculatorConfig` is its
+subclass, so "the configured class subclasses the declared one" would admit DFlash
+checkpoints to `dspark_ddtree` -- exactly the ~0%-acceptance route the measurements
+reject. The predicate therefore checks the *declared* class against
+`DSparkSpeculatorConfig` specifically, and a declared DFlash checkpoint still fails.
+
+Consequence: a DSpark checkpoint with a live Markov head is admissible. Its
+per-depth candidates are conditioned on the top-1 prefix (see the caveat at the top
+of this note), so a branch is an approximation there; a flat tree is unaffected.
+
 
 Consequence for benchmarking: that checkpoint's `method="dspark"` baseline runs a
 different speculator class, so it is not a clean control for DDTree. The clean

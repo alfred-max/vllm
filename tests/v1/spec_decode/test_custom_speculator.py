@@ -229,6 +229,7 @@ def test_speculator_configs_do_not_import_speculators():
 
 _SPEC = "vllm.v1.worker.gpu.spec_decode"
 _DSPARK = f"{_SPEC}.dspark.config.DSparkSpeculatorConfig"
+_DFLASH = f"{_SPEC}.dflash.config.DFlashSpeculatorConfig"
 _LILICORR = f"{_SPEC}.lilicorr.config.LiLiCorrSpeculatorConfig"
 _GEMMA4_MTP = f"{_SPEC}.gemma4.config.Gemma4MTPSpeculatorConfig"
 
@@ -265,6 +266,9 @@ def _checkpoint_spec(
         ("mtp", "yuhuili/EAGLE-LLaMA3-Instruct-8B", None, "llama", None),
         ("eagle", "eagle618/eagle-deepseek-v3-random", None, "deepseek_mtp", None),
         ("dspark", "org/draft", None, "deepseek_mtp", None),
+        # DDTree runs the same DSpark drafter and only changes verification
+        # topology, so a checkpoint declaring DSpark admits it.
+        ("dspark_ddtree", "org/draft", _DSPARK, "qwen3", None),
     ],
 )
 def test_resolve_checkpoint_config_class(method, model, declared, model_type, expected):
@@ -284,6 +288,10 @@ def test_resolve_checkpoint_config_class(method, model, declared, model_type, ex
         ("draft_model", "org/draft", _DSPARK, "qwen3", "is a 'dspark'"),
         ("eagle", "org/draft", _DSPARK, "llama", "is a 'dspark'"),
         ("dflash", "org/draft", _GEMMA4_MTP, "gemma4_mtp", "is a 'mtp'"),
+        # DDTree specializes the DSpark drafter, not the DFlash one: a DFlash
+        # checkpoint driven through DSpark measured ~0% acceptance, so the
+        # subclass relation between the two configs must not admit it.
+        ("dspark_ddtree", "org/draft", _DFLASH, "qwen3", "is a 'dflash'"),
     ],
 )
 def test_resolve_checkpoint_config_class_rejects_mismatch(

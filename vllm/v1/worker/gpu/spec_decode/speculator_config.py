@@ -83,6 +83,22 @@ class SpeculatorConfig:
         return cls
 
     @classmethod
+    def accepts_declared_config(
+        cls, spec: "SpeculativeConfig", declared_cls: type["SpeculatorConfig"]
+    ) -> bool:
+        """Whether this speculator may run on a checkpoint declaring `declared_cls`.
+
+        Only consulted when the configured method differs from the checkpoint's
+        declared base method. A subclass relation covers the common case of
+        specializing the declared speculator; this hook covers the one where the
+        configured config is not a subclass of the declared one but still runs
+        the very same speculator, so the checkpoint's declaration says nothing
+        about the difference. It must be a narrow, provable predicate -- never an
+        "anything goes" escape from the declared-checkpoint check.
+        """
+        return False
+
+    @classmethod
     def default_model(cls, spec: "SpeculativeConfig") -> str | None:
         """The `model` to use when it isn't given."""
         return cls.base_method
@@ -500,7 +516,11 @@ def _resolve_checkpoint_config_class(
     """
     declared_cls = _get_draft_declared_config_class(spec_config)
     if spec_config.method is not None:
-        if declared_cls is not None and declared_cls.base_method != spec_config.method:
+        if (
+            declared_cls is not None
+            and declared_cls.base_method != spec_config.method
+            and not configured_cls.accepts_declared_config(spec_config, declared_cls)
+        ):
             draft = spec_config.draft_model_config
             declared = declared_cls.base_method
             requested = spec_config.custom_method or spec_config.method
