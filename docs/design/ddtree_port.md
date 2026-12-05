@@ -678,6 +678,19 @@ of the ordering is that acceptance alone cannot prove the mask: a mask that leak
 sibling branch produces tokens the target would never have produced while looking
 acceptance-friendly.
 
+It also runs a **plain-greedy reference** (no speculative config) by default:
+`dspark` is not a trustworthy reference if the question is "is the tree wrong",
+because it runs its own verifier. And `--diag` adds two branched variants that are
+wrong by construction, to localize a parity bug in one run:
+
+* `Cm` sets `VLLM_DDTREE_DIAG_CAUSAL`: tree rows and the accepted-path commit
+  still happen, but the mask stays causal. If `Cm` matches `C`, the ancestor mask
+  is having no effect at all.
+* `Ck` sets `VLLM_DDTREE_DIAG_NO_COMPACT`: tokens and counts are committed but the
+  KV slot copies are skipped. If `Ck` matches `C`, the copies are not being read.
+
+Both log a warning at startup, and neither decides the verdict.
+
 ### One-step outcome (done)
 
 `ddtree/runtime.py::build_step_outcome` is the runner-facing seam. Given the

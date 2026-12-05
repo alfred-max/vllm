@@ -12,7 +12,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from tools.ddtree_ab_parity import (
-    GROUPS,
     Group,
     GroupResult,
     SpecMetrics,
@@ -24,6 +23,7 @@ from tools.ddtree_ab_parity import (
     _parse_spec_metrics,
     _parse_trace,
     _spec_config,
+    build_groups,
 )
 
 _METRICS_TEXT = """\
@@ -90,9 +90,10 @@ def test_delta_is_per_run() -> None:
 
 
 def test_spec_config_carries_ddtree_knobs_only_for_ddtree() -> None:
-    dspark = json.loads(_spec_config(GROUPS[0], "/draft", 4, 4))
-    flat = json.loads(_spec_config(GROUPS[1], "/draft", 4, 6))
-    branched = json.loads(_spec_config(GROUPS[2], "/draft", 4, 6))
+    dspark_group, flat_group, branched_group = build_groups(include_baseline=False)
+    dspark = json.loads(_spec_config(dspark_group, "/draft", 4, 4))
+    flat = json.loads(_spec_config(flat_group, "/draft", 4, 6))
+    branched = json.loads(_spec_config(branched_group, "/draft", 4, 6))
 
     assert dspark == {
         "model": "/draft",
@@ -104,6 +105,17 @@ def test_spec_config_carries_ddtree_knobs_only_for_ddtree() -> None:
     assert branched["ddtree_top_k"] == 2
     assert branched["ddtree_chain_seed"] is False
     assert branched["ddtree_budget"] == 6
+
+
+def test_plain_greedy_reference_has_no_speculative_config() -> None:
+    baseline, *_rest = build_groups(include_baseline=True)
+
+    assert baseline.name == "0"
+    assert baseline.method == ""
+    assert baseline.expect_branched is None
+    # No --speculative-config at all: plain greedy is the only reference that
+    # does not depend on a verifier being right.
+    assert _spec_config(baseline, "/draft", 4, 4) is None
 
 
 def _result(name: str, texts: list[str], finish: list[str], problems=None):
@@ -148,9 +160,9 @@ def test_compare_passes_identical_runs() -> None:
 
 
 def test_groups_gate_each_run_on_its_own_trace() -> None:
-    baseline, flat, branched = GROUPS
+    baseline, flat, branched = build_groups(include_baseline=False)
 
-    # The baseline must not verify trees, a flat run must not branch, and a
+    # The dspark baseline must not verify trees, a flat run must not branch, and a
     # branched run must both branch and move KV for an accepted path.
     assert baseline.expect_branched is None
     assert flat.expect_branched is False
@@ -209,8 +221,24 @@ def test_acceptance_metrics_are_none_without_drafts() -> None:
     assert empty.per_position_rates() == []
 
 
+def test_diag_variants_carry_their_switch() -> None:
+    groups = build_groups(include_baseline=False, include_diag=True)
+    by_name = {group.name: group for group in groups}
+
+    assert [group.name for group in groups] == ["A", "B", "C", "Cm", "Ck"]
+    # The normal branched run carries no diagnostic switch; each variant carries
+    # exactly its own.
+    assert set(_env_prefix(by_name["C"], None)) == {
+        "VLLM_DDTREE_VERIFY_TREE",
+        "VLLM_DDTREE_TRACE",
+    }
+    assert _env_prefix(by_name["Cm"], None)["VLLM_DDTREE_DIAG_CAUSAL"] == "1"
+    assert _env_prefix(by_name["Ck"], None)["VLLM_DDTREE_DIAG_NO_COMPACT"] == "1"
+    assert "VLLM_DDTREE_DIAG_NO_COMPACT" not in _env_prefix(by_name["Cm"], None)
+
+
 def test_env_prefix_carries_the_gpu_and_the_ddtree_flags() -> None:
-    baseline, flat, _branched = GROUPS
+    baseline, flat, _branched = build_groups(include_baseline=False)
 
     assert _env_prefix(baseline, None) == {}
     assert _env_prefix(baseline, "1") == {"CUDA_VISIBLE_DEVICES": "1"}

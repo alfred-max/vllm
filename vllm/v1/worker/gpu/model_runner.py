@@ -345,6 +345,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # an explicit opt-in rather than a side effect of the method name.
         self._ddtree_verify_tree = envs.VLLM_DDTREE_VERIFY_TREE
         self._ddtree_trace = envs.VLLM_DDTREE_TRACE
+        # Diagnostics that are wrong by construction; see `envs.py`.
+        self._ddtree_diag_causal = envs.VLLM_DDTREE_DIAG_CAUSAL
+        self._ddtree_diag_no_compact = envs.VLLM_DDTREE_DIAG_NO_COMPACT
         self._ddtree_attn_metadata = None
         # This step's verification plan, its per-row target argmax, and the
         # one-shot logs. All reset per step.
@@ -3033,6 +3036,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if not step.branched:
             return None
+        if self._ddtree_diag_causal:
+            if not self._ddtree_verify_reported:
+                self._ddtree_verify_reported = True
+                logger.warning(
+                    "DDTree VLLM_DDTREE_DIAG_CAUSAL is on: branched trees are "
+                    "verified with the causal mask, so output is wrong by "
+                    "construction. Diagnostic only."
+                )
+            return None
         from vllm.v1.spec_decode.ddtree.attn import DDTreeAttnMetadata
 
         return DDTreeAttnMetadata(
@@ -3183,6 +3195,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dtype=sampled_token_ids.dtype,
                     device=sampled_token_ids.device,
                 )
+        if self._ddtree_diag_no_compact:
+            if not self._ddtree_verify_reported:
+                self._ddtree_verify_reported = True
+                logger.warning(
+                    "DDTree VLLM_DDTREE_DIAG_NO_COMPACT is on: the accepted "
+                    "path's KV is left at its verifier row slots, so output is "
+                    "wrong by construction. Diagnostic only."
+                )
+            return
         for group_id, pairs in copies.items():
             if not pairs:
                 continue

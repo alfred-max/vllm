@@ -226,6 +226,8 @@ if TYPE_CHECKING:
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_DDTREE_VERIFY_TREE: bool = False
     VLLM_DDTREE_TRACE: bool = False
+    VLLM_DDTREE_DIAG_CAUSAL: bool = False
+    VLLM_DDTREE_DIAG_NO_COMPACT: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
@@ -1769,6 +1771,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # `tools/ddtree_ab_parity.py` reads those lines to prove a run exercised the
     # branch path instead of describing a chain.
     "VLLM_DDTREE_TRACE": lambda: bool(int(os.getenv("VLLM_DDTREE_TRACE", "0"))),
+    # Diagnostic only, for localizing a branched-tree bug: verify the tree rows
+    # and commit the accepted path, but keep the causal mask. A branched run with
+    # this on is wrong by construction; comparing it against the normal run says
+    # whether the ancestor mask has any effect at all.
+    "VLLM_DDTREE_DIAG_CAUSAL": lambda: bool(
+        int(os.getenv("VLLM_DDTREE_DIAG_CAUSAL", "0"))
+    ),
+    # Diagnostic only: commit the accepted path's tokens and counts but skip the
+    # KV slot copies, to tell whether the copies are read at all.
+    "VLLM_DDTREE_DIAG_NO_COMPACT": lambda: bool(
+        int(os.getenv("VLLM_DDTREE_DIAG_NO_COMPACT", "0"))
+    ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(

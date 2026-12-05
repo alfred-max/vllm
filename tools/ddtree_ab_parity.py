@@ -73,10 +73,13 @@ TRACE_RE = re.compile(
 class Group:
     """One server configuration to compare.
 
+    `method` empty means no speculative config at all: plain greedy decoding,
+    which is the only reference that does not depend on a verifier being right.
+
     `expect_branched` is what the per-step trace must show for the run to count:
-    None for the baseline (which must not verify trees at all), False for a flat
-    tree (no branched step, no accepted-path KV move), True for a branched one
-    (at least one branched step, and at least one KV move).
+    None for a run that must not verify trees at all, False for a flat tree (no
+    branched step, no accepted-path KV move), True for a branched one (at least
+    one branched step, and at least one KV move).
     """
 
     name: str
@@ -85,27 +88,74 @@ class Group:
     chain_seed: bool = True
     expect_branched: bool | None = None
     must_not_contain: tuple[str, ...] = (MISMATCH_MARKER,)
+    # Diagnostic switch for this run only: "causal" or "no-compact". Both make a
+    # branched run wrong by construction; they exist to localize a bug.
+    diag: str | None = None
 
 
-GROUPS = (
-    Group("A", "dspark"),
-    Group(
-        "B",
-        "dspark_ddtree",
-        top_k=1,
-        chain_seed=True,
-        expect_branched=False,
-        must_not_contain=(MISMATCH_MARKER, SKIP_MARKER),
-    ),
-    Group(
-        "C",
-        "dspark_ddtree",
-        top_k=2,
-        chain_seed=False,
-        expect_branched=True,
-        must_not_contain=(MISMATCH_MARKER, SKIP_MARKER),
-    ),
-)
+# Diagnostic env var per `Group.diag` value.
+_DIAG_ENV = {
+    "causal": "VLLM_DDTREE_DIAG_CAUSAL",
+    "no-compact": "VLLM_DDTREE_DIAG_NO_COMPACT",
+}
+
+
+def build_groups(
+    include_baseline: bool, include_diag: bool = False
+) -> tuple[Group, ...]:
+    """The runs to compare, plain-greedy reference first when asked for.
+
+    With `include_diag`, two extra branched runs bracket the normal one: one with
+    the causal mask (so the ancestor mask cannot matter) and one that skips the
+    KV slot copies. Comparing all three against the plain-greedy reference says
+    which of the two the branched path gets wrong.
+    """
+
+    groups = [
+        Group("A", "dspark"),
+        Group(
+            "B",
+            "dspark_ddtree",
+            top_k=1,
+            chain_seed=True,
+            expect_branched=False,
+            must_not_contain=(MISMATCH_MARKER, SKIP_MARKER),
+        ),
+        Group(
+            "C",
+            "dspark_ddtree",
+            top_k=2,
+            chain_seed=False,
+            expect_branched=True,
+            must_not_contain=(MISMATCH_MARKER, SKIP_MARKER),
+        ),
+    ]
+    if include_diag:
+        groups.append(
+            Group(
+                "Cm",
+                "dspark_ddtree",
+                top_k=2,
+                chain_seed=False,
+                expect_branched=True,
+                must_not_contain=(MISMATCH_MARKER,),
+                diag="causal",
+            )
+        )
+        groups.append(
+            Group(
+                "Ck",
+                "dspark_ddtree",
+                top_k=2,
+                chain_seed=False,
+                expect_branched=True,
+                must_not_contain=(MISMATCH_MARKER,),
+                diag="no-compact",
+            )
+        )
+    if include_baseline:
+        groups.insert(0, Group("0", ""))
+    return tuple(groups)
 
 
 @dataclass
@@ -230,7 +280,11 @@ def _http(
 
 def _spec_config(
     group: Group, draft: str, num_speculative_tokens: int, budget: int
-) -> str:
+) -> str | None:
+    """The `--speculative-config` for one group, or None for plain greedy."""
+
+    if not group.method:
+        return None
     config: dict[str, object] = {
         "model": draft,
         "method": group.method,
@@ -248,7 +302,7 @@ def _spec_config(
 
 
 def _server_command(
-    args: argparse.Namespace, spec_config: str, port: int
+    args: argparse.Namespace, spec_config: str | None, port: int
 ) -> list[str]:
     command = [
         sys.executable,
@@ -262,10 +316,10 @@ def _server_command(
         str(port),
         "--attention-backend",
         args.attention_backend,
-        "--speculative-config",
-        spec_config,
-        *args.server_arg,
     ]
+    if spec_config is not None:
+        command += ["--speculative-config", spec_config]
+    command += args.server_arg
     if not args.no_enforce_eager:
         command.append("--enforce-eager")
     return command
@@ -511,6 +565,8 @@ def _env_prefix(group: Group, gpus: str | None) -> dict[str, str]:
     if group.method == "dspark_ddtree":
         prefix["VLLM_DDTREE_VERIFY_TREE"] = "1"
         prefix["VLLM_DDTREE_TRACE"] = "1"
+    if group.diag is not None:
+        prefix[_DIAG_ENV[group.diag]] = "1"
     return prefix
 
 
@@ -534,14 +590,19 @@ def _run_group(
     else:
         env.pop("VLLM_DDTREE_VERIFY_TREE", None)
         env.pop("VLLM_DDTREE_TRACE", None)
+    for name in _DIAG_ENV.values():
+        env.pop(name, None)
     if args.gpu:
         env["CUDA_VISIBLE_DEVICES"] = args.gpu
     env_prefix = _env_prefix(group, args.gpu)
+    env.update(env_prefix)
 
     log_path = log_dir / f"server_{group.name}.log"
-    variant = group.method
+    variant = group.method or "no speculative config"
     if group.top_k is not None:
         variant += f" top_k={group.top_k} chain_seed={group.chain_seed}"
+    if group.diag is not None:
+        variant += f" [diag {group.diag}]"
     print(f"\n=== {group.name}: {variant}")
     print(f"    {_shell(command, env_prefix)}")
 
@@ -786,6 +847,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=20.0,
         help="Seconds between servers, so the GPU is released first.",
     )
+    parser.add_argument(
+        "--no-baseline",
+        action="store_true",
+        help="Skip the plain-greedy reference group (no speculative config).",
+    )
+    parser.add_argument(
+        "--diag",
+        action="store_true",
+        help="Also run the two diagnostic branched variants (causal mask, and "
+        "no KV compaction) to localize a parity bug.",
+    )
     parser.add_argument("--log-dir", default="ddtree_ab_logs")
     parser.add_argument(
         "--report", default=None, help="JSON report path (default: log dir)."
@@ -876,9 +948,12 @@ def _load_prompts(path: str | None) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     prompts = _load_prompts(args.prompt_file)
+    groups = build_groups(
+        include_baseline=not args.no_baseline, include_diag=args.diag
+    )
 
     if args.dry_run:
-        for group in GROUPS:
+        for group in groups:
             spec = _spec_config(
                 group, args.draft, args.num_speculative_tokens, args.budget
             )
@@ -899,7 +974,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     _preflight(args.gpu)
     results: list[GroupResult] = []
-    for index, group in enumerate(GROUPS):
+    for index, group in enumerate(groups):
         try:
             results.append(_run_group(args, group, prompts, log_dir))
         except (RuntimeError, OSError) as exc:
@@ -912,20 +987,30 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 3
-        if index + 1 < len(GROUPS) and args.cooldown > 0:
+        if index + 1 < len(groups) and args.cooldown > 0:
             time.sleep(args.cooldown)
 
     baseline = results[0]
+    # Diagnostic variants are wrong by construction: report them, but they must
+    # not decide the verdict.
     parity = {
         result.group.name: _compare(baseline, result, prompts)
         for result in results[1:]
+        if result.group.diag is None
+    }
+    diag_parity = {
+        result.group.name: _compare(baseline, result, prompts)
+        for result in results[1:]
+        if result.group.diag is not None
     }
 
     print("\n=== summary")
     for result in results:
-        label = result.group.method
+        label = result.group.method or "no speculative config"
         if result.group.top_k is not None:
             label += f" top_k={result.group.top_k}"
+        if result.group.diag is not None:
+            label += f" [diag {result.group.diag}]"
         print(f"  {result.group.name}  {label:28s} {_format_metrics(result.metrics)}")
         if result.trace.steps:
             print(f"      trace: {_format_trace(result.trace)}")
@@ -939,6 +1024,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n=== {name} vs {baseline.group.name}: {len(problems)} problem(s)")
         for problem in problems:
             print(f"  - {problem}")
+    for name, problems in diag_parity.items():
+        verdict = "differs from" if problems else "matches"
+        print(
+            f"\n=== {name} (diagnostic) {verdict} {baseline.group.name}: "
+            f"{len(problems)} problem(s)"
+        )
+        for problem in problems:
+            print(f"  - {problem}")
     if any(r.group.top_k is not None and r.group.top_k > 1 for r in results):
         print(
             "\n  note: a branched tree that accepts shows up as a lower "
@@ -946,8 +1039,9 @@ def main(argv: list[str] | None = None) -> int:
             "the drafter context is not compacted yet."
         )
     if not failures and not invalid:
+        names = " == ".join(f"{result.group.name}" for result in results)
         print(
-            f"\n  parity: A == B == C, token for token "
+            f"\n  parity: {names}, token for token "
             f"({len(baseline.texts)} generation(s))"
         )
 
@@ -962,6 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
                 "method": result.group.method,
                 "ddtree_top_k": result.group.top_k,
                 "ddtree_chain_seed": result.group.chain_seed,
+                "diag": result.group.diag,
                 "log": str(result.log_path),
                 "problems": result.problems,
                 "warnings": result.warnings,
