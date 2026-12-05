@@ -344,6 +344,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Off by default: enabling it changes what the target verifies, so it is
         # an explicit opt-in rather than a side effect of the method name.
         self._ddtree_verify_tree = envs.VLLM_DDTREE_VERIFY_TREE
+        self._ddtree_trace = envs.VLLM_DDTREE_TRACE
         self._ddtree_attn_metadata = None
         # This step's verification plan, its per-row target argmax, and the
         # one-shot logs. All reset per step.
@@ -3151,6 +3152,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
         decided = [index for index, flag in enumerate(outcome.decided) if flag]
+        if self._ddtree_trace:
+            self._trace_ddtree_step(step, outcome, copies, decided)
         if not step.branched:
             self._check_ddtree_flat_outcome(
                 step, outcome, decided, num_sampled, num_rejected
@@ -3201,6 +3204,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 pairs,
                 kernel_block_size=kernel_block_size,
             )
+
+    def _trace_ddtree_step(
+        self,
+        step: "DDTreeVerifyStep",
+        outcome: "DDTreeStepOutcome",
+        copies: dict[int, tuple[tuple[int, int], ...]],
+        decided: list[int],
+    ) -> None:
+        """Log one line for a step that verified trees (VLLM_DDTREE_TRACE=1).
+
+        The one-shot startup lines cannot answer "did this run exercise the
+        branch path": warmup reaches the same code before the server is ready, so
+        the flags are already burnt by the time requests arrive. A per-step line
+        can, and `moved` is the part that only a branched accept produces.
+        """
+
+        first_pairs = next(iter(copies.values()), ())
+        logger.info(
+            "DDTree step: verified=%d decided=%d branched=%d sampled=%d "
+            "rejected=%d groups=%d copies=%d moved=%d",
+            sum(1 for payload in step.payloads if payload is not None),
+            len(decided),
+            int(step.branched),
+            sum(outcome.num_sampled),
+            sum(outcome.num_rejected),
+            len(copies),
+            len(first_pairs),
+            sum(1 for source, target in first_pairs if source != target),
+        )
 
     def _check_ddtree_flat_outcome(
         self,

@@ -1,0 +1,793 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""One-shot A/B/C gate for DDTree tree verification.
+
+Runs three servers in turn against the same prompts, all greedy:
+
+* ``A`` -- ``method="dspark"``: the drafter's own chain verification, the control.
+* ``B`` -- ``method="dspark_ddtree"`` with ``top_k=1, chain_seed=true``: a flat
+  tree, which must reproduce ``A`` token for token.
+* ``C`` -- ``method="dspark_ddtree"`` with ``top_k=2, chain_seed=false``: a
+  branched tree, which is the configuration that runs the ancestor-only mask and
+  the accepted-path KV move.
+
+Why token parity first, and acceptance rates second: a mask that leaks a sibling
+branch hands a query the wrong KV, after which the tree walk happily accepts
+tokens the target would never have produced. Acceptance looks good and the output
+is wrong. So parity is the gate; acceptance only says whether the tree pays.
+
+Each run is also gated on its own server log: a run whose log shows the branched
+path was skipped (full CUDA graphs, non-greedy sampling, ...) is reported as
+INVALID rather than PASSED.
+
+Run it on the machine that will serve the model (it starts real servers):
+
+    python tools/ddtree_ab_parity.py \
+        --model /path/to/target \
+        --draft /path/to/dspark_draft \
+        --max-tokens 256
+
+Exit codes: 0 all gates passed, 1 parity mismatch, 2 a run did not exercise its
+path, 3 infrastructure failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_PROMPTS = (
+    "Explain in three sentences why the sky is blue.",
+    "Write a Python function that checks whether a string is a palindrome.",
+    "List the first ten prime numbers and say how you know they are prime.",
+)
+# Why a group's run is void rather than failed: tree verification did not happen.
+SKIP_MARKER = "DDTree tree verification inactive"
+MISMATCH_MARKER = "DDTree flat tree disagreement"
+# `VLLM_DDTREE_TRACE=1` makes the runner log one of these per verified step.
+TRACE_RE = re.compile(
+    r"DDTree step: verified=(\d+) decided=(\d+) branched=(\d+) sampled=(\d+) "
+    r"rejected=(\d+) groups=(\d+) copies=(\d+) moved=(\d+)"
+)
+
+
+@dataclass(frozen=True)
+class Group:
+    """One server configuration to compare.
+
+    `expect_branched` is what the per-step trace must show for the run to count:
+    None for the baseline (which must not verify trees at all), False for a flat
+    tree (no branched step, no accepted-path KV move), True for a branched one
+    (at least one branched step, and at least one KV move).
+    """
+
+    name: str
+    method: str
+    top_k: int | None = None
+    chain_seed: bool = True
+    expect_branched: bool | None = None
+    must_not_contain: tuple[str, ...] = (MISMATCH_MARKER,)
+
+
+GROUPS = (
+    Group("A", "dspark"),
+    Group(
+        "B",
+        "dspark_ddtree",
+        top_k=1,
+        chain_seed=True,
+        expect_branched=False,
+        must_not_contain=(MISMATCH_MARKER, SKIP_MARKER),
+    ),
+    Group(
+        "C",
+        "dspark_ddtree",
+        top_k=2,
+        chain_seed=False,
+        expect_branched=True,
+        must_not_contain=(MISMATCH_MARKER, SKIP_MARKER),
+    ),
+)
+
+
+@dataclass
+class TraceTotals:
+    """What the per-step trace says a run actually did."""
+
+    steps: int = 0
+    branched_steps: int = 0
+    samples: int = 0
+    rejected: int = 0
+    copies: int = 0
+    moved: int = 0
+
+    def add(self, match: "re.Match[str]") -> None:
+        verified, _decided, branched, sampled, rejected, _groups, copies, moved = (
+            int(value) for value in match.groups()
+        )
+        if verified <= 0:
+            return
+        self.steps += 1
+        self.branched_steps += int(branched > 0)
+        self.samples += sampled
+        self.rejected += rejected
+        self.copies += copies
+        self.moved += moved
+
+
+def _parse_trace(text: str) -> TraceTotals:
+    totals = TraceTotals()
+    for line in text.splitlines():
+        match = TRACE_RE.search(line)
+        if match:
+            totals.add(match)
+    return totals
+
+
+@dataclass
+class SpecMetrics:
+    """Speculative-decoding counters scraped from `/metrics`."""
+
+    drafts: int = 0
+    draft_tokens: int = 0
+    accepted: int = 0
+    accepted_per_pos: dict[int, int] = field(default_factory=dict)
+
+    def delta(self, before: "SpecMetrics") -> "SpecMetrics":
+        positions = set(self.accepted_per_pos) | set(before.accepted_per_pos)
+        return SpecMetrics(
+            drafts=self.drafts - before.drafts,
+            draft_tokens=self.draft_tokens - before.draft_tokens,
+            accepted=self.accepted - before.accepted,
+            accepted_per_pos={
+                pos: self.accepted_per_pos.get(pos, 0)
+                - before.accepted_per_pos.get(pos, 0)
+                for pos in positions
+            },
+        )
+
+    @property
+    def acceptance_rate(self) -> float | None:
+        if self.draft_tokens <= 0:
+            return None
+        return 100.0 * self.accepted / self.draft_tokens
+
+    @property
+    def acceptance_length(self) -> float | None:
+        if self.drafts <= 0:
+            return None
+        return 1.0 + self.accepted / self.drafts
+
+    def per_position_rates(self) -> list[float]:
+        if self.drafts <= 0:
+            return []
+        return [
+            100.0 * self.accepted_per_pos.get(pos, 0) / self.drafts
+            for pos in sorted(self.accepted_per_pos)
+        ]
+
+
+@dataclass
+class GroupResult:
+    """What one server run produced."""
+
+    group: Group
+    texts: list[str]
+    finish_reasons: list[str]
+    metrics: SpecMetrics | None
+    trace: TraceTotals
+    log_path: Path
+    problems: list[str]
+    warnings: list[str]
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _http(
+    url: str, payload: dict | None = None, timeout: float = 600.0
+) -> tuple[int, bytes]:
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def _spec_config(
+    group: Group, draft: str, num_speculative_tokens: int, budget: int
+) -> str:
+    config: dict[str, object] = {
+        "model": draft,
+        "method": group.method,
+        "num_speculative_tokens": num_speculative_tokens,
+    }
+    if group.top_k is not None:
+        config.update(
+            {
+                "ddtree_budget": budget,
+                "ddtree_top_k": group.top_k,
+                "ddtree_chain_seed": group.chain_seed,
+            }
+        )
+    return json.dumps(config)
+
+
+def _server_command(
+    args: argparse.Namespace, spec_config: str, port: int
+) -> list[str]:
+    command = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "serve",
+        args.model,
+        "--served-model-name",
+        args.served_model_name,
+        "--port",
+        str(port),
+        "--attention-backend",
+        args.attention_backend,
+        "--speculative-config",
+        spec_config,
+        *args.server_arg,
+    ]
+    if not args.no_enforce_eager:
+        command.append("--enforce-eager")
+    return command
+
+
+def _shell(command: list[str], env_extra: dict[str, str]) -> str:
+    """The command as a copy-pasteable shell line (POSIX quoting)."""
+
+    prefix = "".join(f"{key}={value} " for key, value in env_extra.items())
+    return prefix + " ".join(shlex.quote(part) for part in command)
+
+
+def _wait_ready(
+    base_url: str, timeout: float, process: subprocess.Popen, log_path: Path
+) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if process.poll() is not None:
+            tail = _tail(log_path, 30)
+            raise RuntimeError(
+                f"server exited with {process.returncode} before becoming "
+                f"ready; last log lines:\n{tail}"
+            )
+        try:
+            status, _ = _http(f"{base_url}/health", timeout=5.0)
+            if status == 200:
+                return
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            pass
+        time.sleep(2.0)
+    raise RuntimeError(f"server did not become ready within {timeout:.0f}s")
+
+
+def _tail(path: Path, lines: int) -> str:
+    try:
+        text = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(text[-lines:])
+
+
+def _stop(process: subprocess.Popen, timeout: float) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            # vLLM runs the engine core in its own process; take the group down.
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        else:
+            process.terminate()
+        process.wait(timeout=timeout)
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        try:
+            if os.name == "posix":
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _parse_spec_metrics(text: str) -> SpecMetrics | None:
+    """Sum the Prometheus spec-decoding counters in `text`.
+
+    Names follow `SpecDecodingProm`: one counter per draft, per draft token, per
+    accepted token, plus a per-position accepted-token counter labelled
+    `position`. Returns None when the exposition carries none of them, i.e. the
+    server does not report spec decoding at all.
+    """
+
+    metrics = SpecMetrics()
+    found = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or not line.startswith("vllm:spec"):
+            continue
+        parts = line.split(None, 1)
+        name = parts[0].split("{")[0]
+        if not name.endswith("_total"):
+            continue
+        try:
+            value = int(float(parts[-1]))
+        except (IndexError, ValueError):
+            continue
+        found = True
+        if "num_drafts" in name:
+            metrics.drafts += value
+        elif "num_draft_tokens" in name:
+            metrics.draft_tokens += value
+        elif "num_accepted_tokens_per_pos" in name:
+            match = re.search(r'position="(\d+)"', line)
+            if match:
+                pos = int(match.group(1))
+                metrics.accepted_per_pos[pos] = (
+                    metrics.accepted_per_pos.get(pos, 0) + value
+                )
+        elif "num_accepted_tokens" in name:
+            metrics.accepted += value
+    return metrics if found else None
+
+
+def _fetch_spec_metrics(base_url: str) -> SpecMetrics | None:
+    try:
+        status, body = _http(f"{base_url}/metrics", timeout=60.0)
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        return None
+    if status != 200:
+        return None
+    return _parse_spec_metrics(body.decode(errors="replace"))
+
+
+def _complete(
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    ignore_eos: bool,
+    timeout: float,
+) -> tuple[str, str]:
+    payload: dict[str, object] = {
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+    }
+    if ignore_eos:
+        payload["ignore_eos"] = True
+    status, body = _http(f"{base_url}/v1/completions", payload, timeout=timeout)
+    if status != 200:
+        raise RuntimeError(
+            f"completion failed with {status}: {body.decode(errors='replace')[:500]}"
+        )
+    choice = json.loads(body)["choices"][0]
+    return choice["text"], str(choice.get("finish_reason"))
+
+
+def _run_group(
+    args: argparse.Namespace,
+    group: Group,
+    prompts: list[str],
+    log_dir: Path,
+) -> GroupResult:
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    spec_config = _spec_config(
+        group, args.draft, args.num_speculative_tokens, args.budget
+    )
+    command = _server_command(args, spec_config, port)
+    env = dict(os.environ)
+    # The baseline verifies no trees, so tracing it would only add noise.
+    if group.method == "dspark_ddtree":
+        env["VLLM_DDTREE_VERIFY_TREE"] = "1"
+        env["VLLM_DDTREE_TRACE"] = "1"
+    else:
+        env.pop("VLLM_DDTREE_VERIFY_TREE", None)
+        env.pop("VLLM_DDTREE_TRACE", None)
+    env_prefix = {
+        key: env[key]
+        for key in ("VLLM_DDTREE_VERIFY_TREE", "VLLM_DDTREE_TRACE")
+        if key in env
+    }
+
+    log_path = log_dir / f"server_{group.name}.log"
+    variant = group.method
+    if group.top_k is not None:
+        variant += f" top_k={group.top_k} chain_seed={group.chain_seed}"
+    print(f"\n=== {group.name}: {variant}")
+    print(f"    {_shell(command, env_prefix)}")
+
+    ready_offset = 0
+    before: SpecMetrics | None = None
+    after: SpecMetrics | None = None
+    texts: list[str] = []
+    finish_reasons: list[str] = []
+    with log_path.open("w") as log_file:
+        process = subprocess.Popen(
+            command,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=(os.name == "posix"),
+        )
+        try:
+            _wait_ready(base_url, args.startup_timeout, process, log_path)
+            ready_offset = log_path.stat().st_size
+            before = _fetch_spec_metrics(base_url)
+            for _trial in range(args.trials):
+                for index, prompt in enumerate(prompts):
+                    text, finish = _complete(
+                        base_url,
+                        args.served_model_name,
+                        prompt,
+                        args.max_tokens,
+                        args.ignore_eos,
+                        args.request_timeout,
+                    )
+                    texts.append(text)
+                    finish_reasons.append(finish)
+                    print(
+                        f"    [{len(texts):2d}/{len(prompts) * args.trials}] "
+                        f"prompt {index} -> {len(text)} char(s), {finish}"
+                    )
+            after = _fetch_spec_metrics(base_url)
+        finally:
+            _stop(process, args.shutdown_timeout)
+
+    metrics: SpecMetrics | None = None
+    if before is not None and after is not None:
+        metrics = after.delta(before)
+
+    log_text = log_path.read_text(errors="replace")
+    post_startup = log_text[ready_offset:] if ready_offset else log_text
+    problems: list[str] = []
+    warnings: list[str] = []
+    for marker in group.must_not_contain:
+        for line in post_startup.splitlines():
+            if marker in line:
+                problems.append(f"server log reported {line.strip()!r}")
+                break
+
+    trace = _parse_trace(post_startup)
+    if group.expect_branched is None:
+        if trace.steps:
+            warnings.append(
+                f"the baseline logged {trace.steps} DDTree step(s); it should "
+                "not verify trees at all"
+            )
+    elif trace.steps == 0:
+        problems.append(
+            "no 'DDTree step:' line after startup, so nothing was verified as a "
+            "tree even though VLLM_DDTREE_TRACE=1"
+        )
+    elif group.expect_branched and trace.branched_steps == 0:
+        problems.append(
+            f"{trace.steps} traced step(s) but none branched; this run verified "
+            "chains, not the tree mask"
+        )
+    elif group.expect_branched and trace.moved == 0:
+        problems.append(
+            f"{trace.branched_steps} branched step(s) committed no KV move, so "
+            "the accepted path never left the spine"
+        )
+    elif not group.expect_branched and trace.branched_steps:
+        problems.append(
+            f"{trace.branched_steps} step(s) branched in a flat-tree run"
+        )
+    elif not group.expect_branched and trace.moved:
+        problems.append(f"a flat-tree run moved {trace.moved} KV slot(s)")
+
+    return GroupResult(
+        group=group,
+        texts=texts,
+        finish_reasons=finish_reasons,
+        metrics=metrics,
+        trace=trace,
+        log_path=log_path,
+        problems=problems,
+        warnings=warnings,
+    )
+
+
+def _first_difference(left: str, right: str) -> tuple[int, int]:
+    for index, (lchar, rchar) in enumerate(zip(left, right)):
+        if lchar != rchar:
+            return index, 1
+    if len(left) != len(right):
+        return min(len(left), len(right)), 2
+    return -1, 0
+
+
+def _compare(
+    baseline: GroupResult, other: GroupResult, prompts: list[str]
+) -> list[str]:
+    problems: list[str] = []
+    for index in range(len(baseline.texts)):
+        left = baseline.texts[index]
+        right = other.texts[index]
+        same_text = left == right
+        same_finish = (
+            baseline.finish_reasons[index] == other.finish_reasons[index]
+        )
+        if same_text and same_finish:
+            continue
+        prompt_index = index % len(prompts)
+        trial = index // len(prompts)
+        where = f"prompt {prompt_index} trial {trial}"
+        if same_text:
+            problems.append(
+                f"{where}: tokens match but finish_reason differs "
+                f"({baseline.finish_reasons[index]!r} vs "
+                f"{other.finish_reasons[index]!r})"
+            )
+            continue
+        offset, _kind = _first_difference(left, right)
+        start = max(offset - 40, 0)
+        problems.append(
+            f"{where}: diverges at char {offset}/{len(left)} "
+            f"({len(right)} chars)\n"
+            f"      {baseline.group.name}: ...{left[start:offset + 40]!r}\n"
+            f"      {other.group.name}: ...{right[start:offset + 40]!r}"
+        )
+    return problems
+
+
+def _format_metrics(metrics: SpecMetrics | None) -> str:
+    if metrics is None:
+        return "unavailable (no vllm:spec_decode counters in /metrics)"
+    rate = metrics.acceptance_rate
+    length = metrics.acceptance_length
+    per_pos = "/".join(f"{value:.0f}" for value in metrics.per_position_rates())
+    return (
+        f"rate={'-' if rate is None else f'{rate:.1f}%'} "
+        f"length={'-' if length is None else f'{length:.2f}'} "
+        f"drafts={metrics.drafts} tokens={metrics.draft_tokens} "
+        f"accepted={metrics.accepted} per_pos={per_pos or '-'}"
+    )
+
+
+def _format_trace(trace: TraceTotals) -> str:
+    return (
+        f"steps={trace.steps} branched={trace.branched_steps} "
+        f"copies={trace.copies} moved={trace.moved}"
+    )
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="A/B/C parity and acceptance gate for DDTree.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--model", required=True, help="Target model path or id.")
+    parser.add_argument("--draft", required=True, help="Draft model path or id.")
+    parser.add_argument(
+        "--prompt-file",
+        help="JSON list or one prompt per line. Defaults to three built-ins.",
+    )
+    parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument(
+        "--num-speculative-tokens",
+        type=int,
+        default=4,
+        help="Draft width k scheduled per step.",
+    )
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=None,
+        help="ddtree_budget; defaults to --num-speculative-tokens.",
+    )
+    parser.add_argument(
+        "--trials", type=int, default=1, help="Passes over the prompt set."
+    )
+    parser.add_argument(
+        "--ignore-eos",
+        action="store_true",
+        help="Force --max-tokens even past EOS (longer KV-compaction coverage).",
+    )
+    parser.add_argument(
+        "--attention-backend", default="FLEX_ATTENTION"
+    )
+    parser.add_argument(
+        "--served-model-name",
+        default="ddtree-ab",
+        help="Name to request, so the client does not depend on the path.",
+    )
+    parser.add_argument(
+        "--server-arg",
+        action="append",
+        default=[],
+        help="Extra argument for every server; repeatable.",
+    )
+    parser.add_argument(
+        "--no-enforce-eager",
+        action="store_true",
+        help="Let the server capture CUDA graphs (branched runs then skip).",
+    )
+    parser.add_argument("--startup-timeout", type=float, default=1800.0)
+    parser.add_argument("--request-timeout", type=float, default=600.0)
+    parser.add_argument("--shutdown-timeout", type=float, default=90.0)
+    parser.add_argument(
+        "--cooldown",
+        type=float,
+        default=20.0,
+        help="Seconds between servers, so the GPU is released first.",
+    )
+    parser.add_argument("--log-dir", default="ddtree_ab_logs")
+    parser.add_argument(
+        "--report", default=None, help="JSON report path (default: log dir)."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the three server commands and exit.",
+    )
+    args = parser.parse_args(argv)
+    if args.budget is None:
+        args.budget = args.num_speculative_tokens
+    return args
+
+
+def _load_prompts(path: str | None) -> list[str]:
+    if path is None:
+        return list(DEFAULT_PROMPTS)
+    text = Path(path).read_text()
+    try:
+        loaded = json.loads(text)
+    except json.JSONDecodeError:
+        return [line for line in text.splitlines() if line.strip()]
+    if not isinstance(loaded, list) or not all(isinstance(p, str) for p in loaded):
+        raise SystemExit("--prompt-file must be a JSON list of strings or text")
+    return [prompt for prompt in loaded if prompt.strip()]
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    prompts = _load_prompts(args.prompt_file)
+
+    if args.dry_run:
+        for group in GROUPS:
+            spec = _spec_config(
+                group, args.draft, args.num_speculative_tokens, args.budget
+            )
+            prefix = {}
+            if group.method == "dspark_ddtree":
+                prefix = {
+                    "VLLM_DDTREE_VERIFY_TREE": "1",
+                    "VLLM_DDTREE_TRACE": "1",
+                }
+            print(_shell(_server_command(args, spec, 8000), prefix))
+            print()
+        return 0
+
+    log_dir = Path(args.log_dir) / time.strftime("%Y%m%d-%H%M%S")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    report_path = Path(args.report) if args.report else log_dir / "report.json"
+
+    results: list[GroupResult] = []
+    try:
+        for index, group in enumerate(GROUPS):
+            results.append(_run_group(args, group, prompts, log_dir))
+            if index + 1 < len(GROUPS) and args.cooldown > 0:
+                time.sleep(args.cooldown)
+    except (RuntimeError, OSError) as exc:
+        print(f"\nINFRASTRUCTURE FAILURE: {exc}", file=sys.stderr)
+        print(f"  logs: {log_dir}", file=sys.stderr)
+        return 3
+
+    baseline = results[0]
+    parity = {
+        result.group.name: _compare(baseline, result, prompts)
+        for result in results[1:]
+    }
+
+    print("\n=== summary")
+    for result in results:
+        label = result.group.method
+        if result.group.top_k is not None:
+            label += f" top_k={result.group.top_k}"
+        print(f"  {result.group.name}  {label:28s} {_format_metrics(result.metrics)}")
+        if result.trace.steps:
+            print(f"      trace: {_format_trace(result.trace)}")
+        for warning in result.warnings:
+            print(f"      warning: {warning}")
+    print(f"  logs: {log_dir}")
+
+    invalid = [r.group.name for r in results if r.problems]
+    failures = {name: problems for name, problems in parity.items() if problems}
+    for name, problems in failures.items():
+        print(f"\n=== {name} vs {baseline.group.name}: {len(problems)} problem(s)")
+        for problem in problems:
+            print(f"  - {problem}")
+    if any(r.group.top_k is not None and r.group.top_k > 1 for r in results):
+        print(
+            "\n  note: a branched tree that accepts shows up as a lower "
+            "per-position rate at deeper positions only if the drafter keeps up; "
+            "the drafter context is not compacted yet."
+        )
+    if not failures and not invalid:
+        print(
+            f"\n  parity: A == B == C, token for token "
+            f"({len(baseline.texts)} generation(s))"
+        )
+
+    report = {
+        "prompts": prompts,
+        "trials": args.trials,
+        "max_tokens": args.max_tokens,
+        "num_speculative_tokens": args.num_speculative_tokens,
+        "budget": args.budget,
+        "groups": {
+            result.group.name: {
+                "method": result.group.method,
+                "ddtree_top_k": result.group.top_k,
+                "ddtree_chain_seed": result.group.chain_seed,
+                "log": str(result.log_path),
+                "problems": result.problems,
+                "warnings": result.warnings,
+                "trace": {
+                    "steps": result.trace.steps,
+                    "branched_steps": result.trace.branched_steps,
+                    "copies": result.trace.copies,
+                    "moved": result.trace.moved,
+                },
+                "metrics": None
+                if result.metrics is None
+                else {
+                    "acceptance_rate": result.metrics.acceptance_rate,
+                    "acceptance_length": result.metrics.acceptance_length,
+                    "per_position_rates": result.metrics.per_position_rates(),
+                    "drafts": result.metrics.drafts,
+                    "draft_tokens": result.metrics.draft_tokens,
+                    "accepted": result.metrics.accepted,
+                },
+            }
+            for result in results
+        },
+        "parity": failures,
+        "texts": {result.group.name: result.texts for result in results},
+    }
+    report_path.write_text(json.dumps(report, indent=2))
+
+    if invalid:
+        print(f"\nINVALID: {', '.join(invalid)} did not exercise its path")
+        return 2
+    if failures:
+        print(f"\nFAIL: parity mismatch for {', '.join(failures)}")
+        return 1
+    print("\nPASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

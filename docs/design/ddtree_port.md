@@ -657,6 +657,27 @@ engine's counts every step and warns on a disagreement
 result in that mode: rewriting on a disagreement would be the wrong move, and a flat
 tree needs no KV move anyway.
 
+`VLLM_DDTREE_TRACE=1` logs one line per verified step:
+
+```
+DDTree step: verified=256 decided=256 branched=1 sampled=768 rejected=256
+             groups=1 copies=512 moved=2
+```
+
+That line exists because the one-shot startup lines cannot answer "did *this* run
+exercise the branch path": warmup reaches the same code before the server is ready,
+so the flags are already burnt when requests arrive. `moved` is the field only a
+branched accept produces (a flat tree's accepted nodes sit at their committed
+slots, so every copy is the identity).
+
+`tools/ddtree_ab_parity.py` is the one-shot gate that uses it: it runs A
+(`dspark`), B (flat tree) and C (branched tree) in turn against the same greedy
+prompts and reports PASS/FAIL on token parity plus the acceptance counters, and
+INVALID when a run's trace says it verified chains instead of the tree. The point
+of the ordering is that acceptance alone cannot prove the mask: a mask that leaks a
+sibling branch produces tokens the target would never have produced while looking
+acceptance-friendly.
+
 ### One-step outcome (done)
 
 `ddtree/runtime.py::build_step_outcome` is the runner-facing seam. Given the

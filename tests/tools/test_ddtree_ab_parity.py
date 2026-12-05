@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Tests for the DDTree A/B/C harness's pure helpers.
+
+The harness itself starts servers; these cover the parts that decide what its
+verdict means, so a lookup bug cannot report PASS or hide a divergence.
+"""
+
+import json
+from pathlib import Path
+
+from tools.ddtree_ab_parity import (
+    GROUPS,
+    Group,
+    GroupResult,
+    SpecMetrics,
+    TraceTotals,
+    _compare,
+    _load_prompts,
+    _parse_spec_metrics,
+    _parse_trace,
+    _spec_config,
+)
+
+_METRICS_TEXT = """\
+# HELP vllm:spec_decode_num_drafts_total Number of spec decoding drafts.
+# TYPE vllm:spec_decode_num_drafts_total counter
+vllm:spec_decode_num_drafts_total{engine="0",model_name="m"} 10.0
+vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="m"} 40.0
+vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="m"} 24.0
+vllm:spec_decode_num_verified_tokens_total{engine="0",model_name="m"} 40.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total\
+{engine="0",model_name="m",position="0"} 10.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total\
+{engine="0",model_name="m",position="1"} 8.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total\
+{engine="0",model_name="m",position="2"} 4.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total\
+{engine="0",model_name="m",position="3"} 2.0
+vllm:spec_decode_num_verified_tokens_per_pos_total\
+{engine="0",model_name="m",position="0"} 10.0
+vllm:num_requests_running 1.0
+"""
+
+
+def test_parse_spec_metrics_sums_counters_and_positions() -> None:
+    metrics = _parse_spec_metrics(_METRICS_TEXT)
+
+    assert metrics is not None
+    assert metrics.drafts == 10
+    assert metrics.draft_tokens == 40
+    assert metrics.accepted == 24
+    # The verified per-position counter must not be read as accepted ones.
+    assert metrics.accepted_per_pos == {0: 10, 1: 8, 2: 4, 3: 2}
+    assert metrics.acceptance_rate == 60.0
+    assert metrics.acceptance_length == 3.4
+    assert metrics.per_position_rates() == [100.0, 80.0, 40.0, 20.0]
+
+
+def test_parse_spec_metrics_without_spec_decoding_is_none() -> None:
+    assert _parse_spec_metrics("vllm:num_requests_running 1.0\n") is None
+
+
+def test_delta_is_per_run() -> None:
+    before = SpecMetrics(
+        drafts=10,
+        draft_tokens=40,
+        accepted=24,
+        accepted_per_pos={0: 10, 1: 8, 2: 4, 3: 2},
+    )
+    after = SpecMetrics(
+        drafts=20,
+        draft_tokens=80,
+        accepted=40,
+        accepted_per_pos={0: 20, 1: 12, 2: 6, 3: 2},
+    )
+
+    delta = after.delta(before)
+
+    # Only this run's counters count, so the pre-run numbers cancel out.
+    assert delta.drafts == 10
+    assert delta.draft_tokens == 40
+    assert delta.accepted == 16
+    assert delta.acceptance_rate == 40.0
+    assert delta.per_position_rates() == [100.0, 40.0, 20.0, 0.0]
+
+
+def test_spec_config_carries_ddtree_knobs_only_for_ddtree() -> None:
+    dspark = json.loads(_spec_config(GROUPS[0], "/draft", 4, 4))
+    flat = json.loads(_spec_config(GROUPS[1], "/draft", 4, 6))
+    branched = json.loads(_spec_config(GROUPS[2], "/draft", 4, 6))
+
+    assert dspark == {
+        "model": "/draft",
+        "method": "dspark",
+        "num_speculative_tokens": 4,
+    }
+    assert flat["method"] == "dspark_ddtree"
+    assert (flat["ddtree_top_k"], flat["ddtree_chain_seed"]) == (1, True)
+    assert branched["ddtree_top_k"] == 2
+    assert branched["ddtree_chain_seed"] is False
+    assert branched["ddtree_budget"] == 6
+
+
+def _result(name: str, texts: list[str], finish: list[str], problems=None):
+    return GroupResult(
+        group=Group(name, "dspark_ddtree", top_k=2, chain_seed=False),
+        texts=texts,
+        finish_reasons=finish,
+        metrics=None,
+        trace=TraceTotals(),
+        log_path=Path(f"/tmp/server_{name}.log"),
+        problems=list(problems or []),
+        warnings=[],
+    )
+
+
+def test_compare_reports_divergence_with_context() -> None:
+    baseline = _result("A", ["hello world"], ["stop"])
+    other = _result("C", ["hello there"], ["stop"])
+
+    problems = _compare(baseline, other, ["prompt"])
+
+    assert len(problems) == 1
+    assert "prompt 0 trial 0" in problems[0]
+    assert "diverges at char 6" in problems[0]
+
+
+def test_compare_flags_a_finish_reason_difference() -> None:
+    baseline = _result("A", ["same"], ["stop"])
+    other = _result("C", ["same"], ["length"])
+
+    problems = _compare(baseline, other, ["prompt"])
+
+    assert len(problems) == 1
+    assert "finish_reason" in problems[0]
+
+
+def test_compare_passes_identical_runs() -> None:
+    baseline = _result("A", ["a", "b"], ["stop", "stop"])
+    other = _result("C", ["a", "b"], ["stop", "stop"])
+
+    assert _compare(baseline, other, ["p0", "p1"]) == []
+
+
+def test_groups_gate_each_run_on_its_own_trace() -> None:
+    baseline, flat, branched = GROUPS
+
+    # The baseline must not verify trees, a flat run must not branch, and a
+    # branched run must both branch and move KV for an accepted path.
+    assert baseline.expect_branched is None
+    assert flat.expect_branched is False
+    assert branched.expect_branched is True
+    for group in (flat, branched):
+        assert "DDTree tree verification inactive" in group.must_not_contain
+        assert "DDTree flat tree disagreement" in group.must_not_contain
+
+
+_LOG = """\
+INFO DDTree step: verified=256 decided=256 branched=1 sampled=768 rejected=256 \
+groups=1 copies=512 moved=2
+INFO DDTree step: verified=256 decided=256 branched=1 sampled=1024 rejected=0 \
+groups=1 copies=512 moved=0
+INFO DDTree step: verified=0 decided=0 branched=0 sampled=0 rejected=0 \
+groups=0 copies=0 moved=0
+INFO DDTree: every tree this step is flat
+"""
+
+
+def test_parse_trace_counts_branched_steps_and_moves() -> None:
+    trace = _parse_trace(_LOG)
+
+    # The verified=0 line is not a verified step, and the one-shot line is not a
+    # trace line at all.
+    assert trace.steps == 2
+    assert trace.branched_steps == 2
+    assert trace.samples == 768 + 1024
+    assert trace.copies == 1024
+    assert trace.moved == 2
+
+
+def test_parse_trace_without_verification_is_empty() -> None:
+    trace = _parse_trace("INFO DDTree: every tree this step is flat\n")
+
+    assert trace.steps == 0
+    assert trace.branched_steps == 0
+    assert trace.moved == 0
+
+
+def test_load_prompts_reads_json_and_plain_text(tmp_path) -> None:
+    json_path = tmp_path / "prompts.json"
+    json_path.write_text(json.dumps(["one", "two"]))
+    text_path = tmp_path / "prompts.txt"
+    text_path.write_text("one\n\ntwo\n")
+
+    assert _load_prompts(str(json_path)) == ["one", "two"]
+    assert _load_prompts(str(text_path)) == ["one", "two"]
+
+
+def test_acceptance_metrics_are_none_without_drafts() -> None:
+    empty = SpecMetrics()
+
+    assert empty.acceptance_rate is None
+    assert empty.acceptance_length is None
+    assert empty.per_position_rates() == []

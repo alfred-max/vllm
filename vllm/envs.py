@@ -225,6 +225,7 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_DDTREE_VERIFY_TREE: bool = False
+    VLLM_DDTREE_TRACE: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
@@ -1757,11 +1758,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # routing instead of routing from logits; 0 restores the kernel's routing.
     "VLLM_MOE_SKIP_PADDING": lambda: bool(int(os.getenv("VLLM_MOE_SKIP_PADDING", "1"))),
     # Verify a DDTree draft tree with the target instead of the flat chain.
-    # Requires flex attention as the attention backend, and a flat (chain-shaped)
-    # tree until the tree-aware sampler is wired; anything else raises.
+    # Requires flex attention as the attention backend; a branched tree needs it
+    # for the ancestor-only mask, and anything that cannot express that mask
+    # raises rather than verifying a tree as a chain.
     "VLLM_DDTREE_VERIFY_TREE": lambda: bool(
         int(os.getenv("VLLM_DDTREE_VERIFY_TREE", "0"))
     ),
+    # Log one line per step that verified DDTree trees: how many, whether any
+    # branched, and how many KV slot copies committing the accepted paths made.
+    # `tools/ddtree_ab_parity.py` reads those lines to prove a run exercised the
+    # branch path instead of describing a chain.
+    "VLLM_DDTREE_TRACE": lambda: bool(int(os.getenv("VLLM_DDTREE_TRACE", "0"))),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(
