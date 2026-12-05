@@ -580,6 +580,15 @@ node `i - 1`, and a value of `0` means "my parent is the anchor row". A request
 without a payload reports 0 tree nodes, so a mixed batch keeps its causal rows and
 the table only needs one 64-bit word per slot.
 
+**The table's width comes from the trees, not the batch.** Both helpers size their
+rows by the widest *tree*, and a request without one is filled with zeros. Sizing
+them by the widest request instead looked natural and was wrong twice over: a
+prefill chunk can have thousands of rows, which bloated the table to
+`num_reqs x chunk` and tripped the 64-slot limit -- the first mixed
+prefill+decode batch crashed the engine in warmup. A tree that needs more than 63
+nodes does not crash either: `plan_verify_step` refuses to verify it and the
+request falls back to chain verification.
+
 The cost of this choice: DDTree verification **requires flex attention as the
 target's attention backend**. That is a real deployment constraint, not a
 footnote -- with flashinfer or flash_attn the tree would be verified as a chain,

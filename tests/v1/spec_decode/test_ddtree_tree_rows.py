@@ -214,6 +214,59 @@ def test_verify_step_exposes_visible_bits() -> None:
     assert len(step.visible_bits[0]) == len(step.parent_ids[0])
 
 
+def test_a_prefill_chunk_does_not_widen_the_tree_tables() -> None:
+    # A prefill chunk next to a tree request has hundreds of rows and no tree.
+    # It must neither widen the mask tables nor hit the slot limit: its rows are
+    # never read as tree rows.
+    step = _verify_step(
+        ["r0", "r1"],
+        {"r0": _branched_payload()},
+        [4, 100],
+        [[11, 12, 21], []],
+        [100, 0],
+    )
+
+    assert step.payloads[0] is not None
+    assert step.payloads[1] is None
+    assert step.anchor_rows == (0, 4)
+    # One anchor slot plus three nodes.
+    assert len(step.visible_bits[0]) == 4
+    assert step.visible_bits[1] == (0, 0, 0, 0)
+    assert len(step.parent_ids[0]) == len(step.parent_ids[1]) == 4
+    assert step.num_tree_tokens == (3, 0)
+
+
+def test_a_tree_at_the_mask_slot_limit_is_verified() -> None:
+    nodes = 63
+    tokens = tuple(range(1, nodes + 1))
+    payload = _payload(
+        tokens, (-1,) + tuple(range(nodes - 1)), tuple(range(1, nodes + 1))
+    )
+
+    step = _verify_step(["r0"], {"r0": payload}, [nodes + 1], [list(tokens)], [100])
+
+    # 1 anchor slot + 63 nodes = exactly the 64 slots a 64-bit mask addresses.
+    assert step.any_verified
+    assert len(step.visible_bits[0]) == 64
+    assert step.num_tree_tokens == (nodes,)
+
+
+def test_a_tree_wider_than_the_mask_falls_back_to_chain() -> None:
+    nodes = 64
+    tokens = tuple(range(1, nodes + 1))
+    payload = _payload(
+        tokens, (-1,) + tuple(range(nodes - 1)), tuple(range(1, nodes + 1))
+    )
+
+    step = _verify_step(["r0"], {"r0": payload}, [nodes + 1], [list(tokens)], [100])
+
+    # 65 slots do not fit the mask, so the request is verified as a chain instead
+    # of raising: a wide tree is a configuration problem, not a fatal one.
+    assert not step.any_verified
+    assert step.num_tree_tokens == (0,)
+    assert len(step.visible_bits[0]) == 1
+
+
 def test_visibility_excludes_siblings() -> None:
     plan = plan_tree_rows(
         payloads=[_branched_payload()],

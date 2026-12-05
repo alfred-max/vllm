@@ -252,18 +252,24 @@ def plan_parent_rows(
     table the flex attention mask reads; the parent rows themselves describe the
     tree (and are what the tests and logs show).
 
+    The width comes from the **tree** requests only. A request without a tree can
+    have thousands of rows (a prefill chunk) and is never read as a tree row --
+    its ``num_tree_tokens`` is 0 -- so widening the table for it would size the
+    mask by the batch's longest prefill.
+
     Args:
         plan: The row plan the batch was laid out with.
 
     Returns:
         ``(parent_slots, num_tree_tokens)``. Every parent row is padded to the
-        widest request with ``-1``; a request without a payload has
+        widest tree with ``-1``; a request without a payload has
         ``num_tree_tokens == 0``, so the mask leaves its causal rows alone.
     """
 
     num_requests = len(plan.num_rows_per_request)
-    per_request: list[tuple[int, ...]] = []
+    per_request: dict[int, tuple[int, ...]] = {}
     counts: list[int] = []
+    width = 1
     for request in range(num_requests):
         anchor = plan.anchor_row(request)
         parents: list[int] = []
@@ -276,16 +282,16 @@ def plan_parent_rows(
             )
             if plan.compact_index[row] != NOT_A_TREE_NODE:
                 tree_nodes += 1
-        per_request.append(tuple(parents))
         counts.append(tree_nodes)
+        if tree_nodes:
+            per_request[request] = tuple(parents)
+            width = max(width, len(parents))
 
-    width = max((len(parents) for parents in per_request), default=1)
-    width = max(width, 1)
-    padded = tuple(
-        parents + (PREFIX_PARENT_ROW,) * (width - len(parents))
-        for parents in per_request
-    )
-    return padded, tuple(counts)
+    rows: list[tuple[int, ...]] = []
+    for request in range(num_requests):
+        parents = per_request.get(request, ())
+        rows.append(parents + (PREFIX_PARENT_ROW,) * (width - len(parents)))
+    return tuple(rows), tuple(counts)
 
 
 def plan_visible_bits(plan: DDTreeRowPlan) -> tuple[tuple[int, ...], ...]:
@@ -308,37 +314,40 @@ def plan_visible_bits(plan: DDTreeRowPlan) -> tuple[tuple[int, ...], ...]:
         One tuple of int64-sized bitmasks per request, padded to one width.
 
     Raises:
-        ValueError: If a request holds more slots than a 64-bit mask can address.
+        ValueError: If a tree holds more slots than a 64-bit mask can address.
     """
 
     num_requests = len(plan.num_rows_per_request)
-    per_request: list[tuple[int, ...]] = []
+    per_request: dict[int, tuple[int, ...]] = {}
+    width = 1
     for request in range(num_requests):
+        if plan.num_tree_nodes(request) == 0:
+            # Never read as a tree row, and it may be a whole prefill chunk: its
+            # row count says nothing about how wide the table must be.
+            continue
         anchor = plan.anchor_row(request)
-        has_tree = plan.num_tree_nodes(request) > 0
         bits: list[int] = []
         for row in plan.request_rows(request):
             slot = row - anchor
-            if slot >= MAX_VISIBLE_SLOTS:
-                raise ValueError(
-                    f"request {request} has {slot + 1} verifier rows; a tree mask "
-                    f"addresses at most {MAX_VISIBLE_SLOTS} slots"
-                )
             mask = (1 << 0) | (1 << slot)
             cursor = plan.parent_rows[row]
             while cursor != PREFIX_PARENT_ROW and cursor >= anchor:
                 mask |= 1 << (cursor - anchor)
                 cursor = plan.parent_rows[cursor]
-            bits.append(mask if has_tree else 0)
-        per_request.append(tuple(bits))
+            bits.append(mask)
+        if len(bits) > MAX_VISIBLE_SLOTS:
+            raise ValueError(
+                f"request {request} verifies {len(bits) - 1} tree node(s); a tree "
+                f"mask addresses at most {MAX_VISIBLE_SLOTS - 1}"
+            )
+        per_request[request] = tuple(bits)
+        width = max(width, len(bits))
 
-    width = max((len(bits) for bits in per_request), default=1)
-    width = max(width, 1)
-    if width > MAX_VISIBLE_SLOTS:
-        raise ValueError(
-            f"a tree mask addresses at most {MAX_VISIBLE_SLOTS} slots, got {width}"
-        )
-    return tuple(bits + (0,) * (width - len(bits)) for bits in per_request)
+    rows: list[tuple[int, ...]] = []
+    for request in range(num_requests):
+        bits = per_request.get(request, ())
+        rows.append(bits + (0,) * (width - len(bits)))
+    return tuple(rows)
 
 
 def visibility_pairs(plan: DDTreeRowPlan) -> tuple[tuple[int, int], ...]:
@@ -417,8 +426,9 @@ def plan_verify_step(
     scheduled: its node count must equal the request's draft-row count and its
     flat chain must be a prefix of the drafts the row carries. Anything else (a
     tree wider than the scheduled rows, a trimmed batch, drafts replaced since
-    the tree was built) falls back to chain verification, which is always
-    correct -- it just accepts a prefix instead of a path.
+    the tree was built, a tree too large for the mask's 64-bit slots) falls back
+    to chain verification, which is always correct -- it just accepts a prefix
+    instead of a path.
 
     Args:
         req_ids: Request ids in batch order.
@@ -472,6 +482,8 @@ def plan_verify_step(
         payload = payload_by_req_id.get(req_id)
         if payload is not None and (
             payload.num_tree_nodes != width
+            # One anchor slot plus one slot per node must fit a 64-bit mask.
+            or payload.num_tree_nodes >= MAX_VISIBLE_SLOTS
             or len(payload.flat_draft_token_ids) > width
             or drafts[: len(payload.flat_draft_token_ids)]
             != payload.flat_draft_token_ids
