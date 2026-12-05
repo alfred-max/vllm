@@ -7,6 +7,8 @@ verdict means, so a lookup bug cannot report PASS or hide a divergence.
 """
 
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from tools.ddtree_ab_parity import (
@@ -16,6 +18,7 @@ from tools.ddtree_ab_parity import (
     SpecMetrics,
     TraceTotals,
     _compare,
+    _http,
     _load_prompts,
     _parse_spec_metrics,
     _parse_trace,
@@ -203,3 +206,43 @@ def test_acceptance_metrics_are_none_without_drafts() -> None:
     assert empty.acceptance_rate is None
     assert empty.acceptance_length is None
     assert empty.per_position_rates() == []
+
+
+class _Ok(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        body = b'{"data": []}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+def test_http_ignores_environment_proxies(monkeypatch) -> None:
+    """A proxy in the environment must not swallow the loopback readiness probe.
+
+    It did once: the server was up and answering, every probe went to the proxy,
+    and the harness reported the server as never ready.
+    """
+
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("http_proxy", "http://10.255.255.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://10.255.255.1:9")
+    monkeypatch.setenv("all_proxy", "http://10.255.255.1:9")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Ok)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, body = _http(
+            f"http://127.0.0.1:{server.server_port}/health", timeout=5.0
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert status == 200
+    assert b"data" in body

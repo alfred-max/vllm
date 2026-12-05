@@ -39,6 +39,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -200,6 +201,13 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+# This harness only ever talks to a server it started on loopback. `urlopen`
+# honours http_proxy-style variables by default, and a proxy in the environment
+# then swallows those requests -- which looks exactly like a server that never
+# becomes ready.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _http(
     url: str, payload: dict | None = None, timeout: float = 600.0
 ) -> tuple[int, bytes]:
@@ -210,7 +218,7 @@ def _http(
         headers={"Content-Type": "application/json"} if data else {},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with _OPENER.open(req, timeout=timeout) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
@@ -266,25 +274,121 @@ def _shell(command: list[str], env_extra: dict[str, str]) -> str:
     return prefix + " ".join(shlex.quote(part) for part in command)
 
 
+# Startup failures that leave the launcher process alive, so waiting for it to
+# exit (or for /health) would spin until the timeout with no explanation.
+FATAL_MARKERS = (
+    "Engine core initialization failed",
+    "EngineCore failed to start",
+    "CUDA out of memory",
+    "Address already in use",
+    "Traceback (most recent call last)",
+)
+
+
 def _wait_ready(
-    base_url: str, timeout: float, process: subprocess.Popen, log_path: Path
+    base_url: str,
+    timeout: float,
+    process: subprocess.Popen,
+    log_path: Path,
+    served_model_name: str,
+    stall_timeout: float,
+    model_fallback_after: float = 120.0,
 ) -> None:
-    deadline = time.time() + timeout
+    """Block until the server can answer for the served model.
+
+    Readiness is checked two ways because a server can be up in one sense and not
+    the other: `/health` is 200 only when the engine client answers, while
+    `/v1/models` becomes available earlier. Waiting on `/health` alone left an
+    earlier run spinning for its whole timeout with an API server that was plainly
+    serving and an engine core that never logged anything.
+
+    Everything that makes this wait opaque is reported as it happens: the last
+    HTTP status, the last log line, a stalled-log warning, and the failure markers
+    that leave the launcher alive while the engine is dead.
+    """
+
+    started = time.time()
+    deadline = started + timeout
+    next_report = started + 15.0
+    last_status: int | str = "no response"
+    last_size = -1
+    last_change = started
     while time.time() < deadline:
         if process.poll() is not None:
-            tail = _tail(log_path, 30)
             raise RuntimeError(
-                f"server exited with {process.returncode} before becoming "
-                f"ready; last log lines:\n{tail}"
+                f"server exited with {process.returncode} before becoming ready"
+                f"\n{_tail(log_path, 40)}"
             )
+        log_text = _read_log(log_path)
+        size = len(log_text)
+        if size != last_size:
+            last_size = size
+            last_change = time.time()
+        for marker in FATAL_MARKERS:
+            if marker in log_text:
+                raise RuntimeError(
+                    f"server failed during startup ({marker})\n"
+                    f"{_tail(log_path, 40)}"
+                )
+
         try:
             status, _ = _http(f"{base_url}/health", timeout=5.0)
+            last_status = status
             if status == 200:
                 return
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
-            pass
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            # Keep the reason: 'no response' hid a proxy swallowing the request
+            # for a whole timeout once.
+            last_status = f"failed ({type(exc).__name__}: {exc})"[:160]
+
+        elapsed = time.time() - started
+        if elapsed >= model_fallback_after:
+            # The model list can answer before /health does; a 200 that names the
+            # served model is enough to start sending requests.
+            try:
+                status, body = _http(f"{base_url}/v1/models", timeout=5.0)
+                if status == 200 and served_model_name in body.decode(
+                    errors="replace"
+                ):
+                    return
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                pass
+
+        now = time.time()
+        if stall_timeout > 0 and now - last_change > stall_timeout:
+            raise RuntimeError(
+                f"no new log output for {now - last_change:.0f}s while waiting "
+                f"for {base_url} (health={last_status}, last line: "
+                f"{_last_line(log_text) or '<none yet>'})\n{_tail(log_path, 40)}"
+            )
+        if now >= next_report:
+            next_report = now + 15.0
+            print(
+                f"    waiting for {base_url} ({elapsed:.0f}s) "
+                f"health={last_status} silent_for={now - last_change:.0f}s "
+                f"last log: {_last_line(log_text) or '<none yet>'}"
+            )
         time.sleep(2.0)
-    raise RuntimeError(f"server did not become ready within {timeout:.0f}s")
+    raise RuntimeError(
+        f"server did not become ready within {timeout:.0f}s "
+        f"(health={last_status}); last log lines:"
+        f"\n{_tail(log_path, 40)}"
+    )
+
+
+def _read_log(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def _last_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped[-160:]
+    return ""
 
 
 def _tail(path: Path, lines: int) -> str:
@@ -441,7 +545,14 @@ def _run_group(
             start_new_session=(os.name == "posix"),
         )
         try:
-            _wait_ready(base_url, args.startup_timeout, process, log_path)
+            _wait_ready(
+                base_url,
+                args.startup_timeout,
+                process,
+                log_path,
+                args.served_model_name,
+                args.stall_timeout,
+            )
             ready_offset = log_path.stat().st_size
             before = _fetch_spec_metrics(base_url)
             for _trial in range(args.trials):
@@ -634,7 +745,18 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="Let the server capture CUDA graphs (branched runs then skip).",
     )
-    parser.add_argument("--startup-timeout", type=float, default=1800.0)
+    parser.add_argument(
+        "--startup-timeout",
+        type=float,
+        default=900.0,
+        help="Seconds to wait for /health or /v1/models before failing.",
+    )
+    parser.add_argument(
+        "--stall-timeout",
+        type=float,
+        default=600.0,
+        help="Fail when the server log has not grown for this long (0: never).",
+    )
     parser.add_argument("--request-timeout", type=float, default=600.0)
     parser.add_argument("--shutdown-timeout", type=float, default=90.0)
     parser.add_argument(
@@ -656,6 +778,51 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     if args.budget is None:
         args.budget = args.num_speculative_tokens
     return args
+
+
+def _preflight() -> None:
+    """Warn about the two ways a fresh server silently fails to start.
+
+    This harness needs the GPU to itself, and it reports a startup failure as a
+    timeout unless the cause is visible. A GPU already holding the target model,
+    or a server already bound to vLLM's default port, are the usual reasons.
+    """
+
+    if shutil.which("nvidia-smi"):
+        try:
+            result = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=index,name,memory.used,memory.total",
+                    "--format=csv,noheader",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            for line in result.stdout.splitlines():
+                fields = [field.strip() for field in line.split(",")]
+                if len(fields) != 4:
+                    continue
+                used = int(re.sub(r"[^0-9]", "", fields[2]) or 0)
+                total = int(re.sub(r"[^0-9]", "", fields[3]) or 0)
+                if total and used / total > 0.5:
+                    print(
+                        f"  warning: GPU {fields[0]} ({fields[1]}) is already "
+                        f"{100 * used / total:.0f}% used ({fields[2]} of "
+                        f"{fields[3]}); stop other servers first"
+                    )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1.0)
+        if sock.connect_ex(("127.0.0.1", 8000)) == 0:
+            print(
+                "  warning: something is already serving on :8000, so a vLLM "
+                "server may still be running (it will hold the GPU)"
+            )
 
 
 def _load_prompts(path: str | None) -> list[str]:
@@ -694,16 +861,28 @@ def main(argv: list[str] | None = None) -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     report_path = Path(args.report) if args.report else log_dir / "report.json"
 
+    print(
+        "Each group starts its own server on a free port, one at a time. Stop "
+        "any other server on this GPU first, or startup will fail for lack of "
+        "memory."
+    )
+    _preflight()
     results: list[GroupResult] = []
-    try:
-        for index, group in enumerate(GROUPS):
+    for index, group in enumerate(GROUPS):
+        try:
             results.append(_run_group(args, group, prompts, log_dir))
-            if index + 1 < len(GROUPS) and args.cooldown > 0:
-                time.sleep(args.cooldown)
-    except (RuntimeError, OSError) as exc:
-        print(f"\nINFRASTRUCTURE FAILURE: {exc}", file=sys.stderr)
-        print(f"  logs: {log_dir}", file=sys.stderr)
-        return 3
+        except (RuntimeError, OSError) as exc:
+            print(
+                f"\nINFRASTRUCTURE FAILURE in group {group.name}: {exc}",
+                file=sys.stderr,
+            )
+            print(
+                f"  log: {log_dir / f'server_{group.name}.log'}",
+                file=sys.stderr,
+            )
+            return 3
+        if index + 1 < len(GROUPS) and args.cooldown > 0:
+            time.sleep(args.cooldown)
 
     baseline = results[0]
     parity = {
