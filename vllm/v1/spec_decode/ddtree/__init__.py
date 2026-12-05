@@ -16,6 +16,11 @@ The package is split so that each stage can be tested in isolation:
 * `ddtree.metadata` -- compact verifier row layout and tree attention mask.
 * `ddtree.verify` -- greedy verification of a payload against target rows.
 * `ddtree.parent_metadata` -- root-plus-tree parent rows for state replay.
+* `ddtree.tree_rows` -- verifier row plan, and one step's verification plan.
+* `ddtree.compact` -- accepted path -> KV slot copies.
+* `ddtree.accept` -- the greedy tree walk the runner commits from.
+* `ddtree.runtime` -- one step, from rows to committed tokens and KV copies.
+* `ddtree.attn` -- supplies parent rows to an attention metadata builder.
 """
 
 from vllm.v1.spec_decode.ddtree.accept import (
@@ -48,7 +53,8 @@ from vllm.v1.spec_decode.ddtree.parent_metadata import (
     build_padded_parent_ids,
     full_parent_ids_from_payload,
 )
-from vllm.v1.spec_decode.ddtree.payload import (    DDTreeDraftPayload,
+from vllm.v1.spec_decode.ddtree.payload import (
+    DDTreeDraftPayload,
     build_ddtree_payloads_from_logits,
     build_ddtree_payloads_from_topk,
     payload_from_tree,
@@ -69,9 +75,11 @@ from vllm.v1.spec_decode.ddtree.tree import (
 )
 from vllm.v1.spec_decode.ddtree.tree_rows import (
     DDTreeRowPlan,
+    DDTreeVerifyStep,
     ancestor_rows,
     plan_parent_rows,
     plan_tree_rows,
+    plan_verify_step,
     visibility_pairs,
 )
 from vllm.v1.spec_decode.ddtree.verify import (
@@ -97,6 +105,7 @@ __all__ = [
     "DDTreeStepOutcome",
     "DDTreeVerificationResult",
     "DDTreeVerifierMetadata",
+    "DDTreeVerifyStep",
     "DDTreeWalkResult",
     "BatchedDDTreeVerifierMetadata",
     "DraftCandidate",
@@ -128,6 +137,7 @@ __all__ = [
     "payload_from_tree",
     "plan_parent_rows",
     "plan_tree_rows",
+    "plan_verify_step",
     "tree_from_payload",
     "validate_accepted_path",
     "visibility_pairs",

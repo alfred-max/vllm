@@ -1103,6 +1103,86 @@ def copy_kv_cache_blocks_inplace(
         blocks[dst] = blocks[src]
 
 
+def copy_kv_cache_slots_inplace(
+    kv_caches: Iterable[torch.Tensor],
+    slot_copies: Sequence[tuple[int, int]],
+    *,
+    kernel_block_size: int,
+) -> None:
+    """Copy individual KV tokens between slots, in place.
+
+    ``copy_kv_cache_blocks_inplace`` moves whole scheduler blocks, which cannot
+    express a token-level move: a source and its destination usually share a
+    block, so copying the block would also overwrite the committed tokens that
+    block holds. This copies one token's K/V per pair instead.
+
+    The layer views are logical ``[block, head, token-in-block, content]`` pages
+    (see `create_kv_cache_views`), so the third axis indexes a token within a
+    kernel block and the copy is layout independent.
+
+    Args:
+        kv_caches: Per-layer KV cache views. Layers that alias the same view are
+            copied once.
+        slot_copies: ``(source_slot, destination_slot)`` pairs. Pairs that are
+            equal or negative are dropped.
+        kernel_block_size: Tokens per kernel block of the group these caches
+            belong to.
+
+    Raises:
+        NotImplementedError: If a cache's per-token state axis is not one state
+            per token, i.e. the third axis is not `kernel_block_size`.
+    """
+
+    pairs = [
+        (int(src), int(dst))
+        for src, dst in slot_copies
+        if int(src) >= 0 and int(dst) >= 0 and int(src) != int(dst)
+    ]
+    if not pairs or kernel_block_size <= 0:
+        return
+
+    pairs_np = np.array(pairs, dtype=np.int64)
+    src_blocks, src_offsets = np.divmod(pairs_np[:, 0], kernel_block_size)
+    dst_blocks, dst_offsets = np.divmod(pairs_np[:, 1], kernel_block_size)
+    # One set of index tensors per device: every layer of a group reads them.
+    indices: dict[torch.device, tuple[torch.Tensor, ...]] = {}
+    seen: set[tuple[Any, ...]] = set()
+    for cache in kv_caches:
+        key = (
+            cache.device,
+            cache.data_ptr(),
+            tuple(cache.shape),
+            tuple(cache.stride()),
+            cache.element_size(),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        if cache.ndim != 4:
+            # Not a paged attention view (e.g. a raw byte buffer a custom cache
+            # spec lays out itself).
+            continue
+        if cache.shape[2] != kernel_block_size:
+            raise NotImplementedError(
+                f"DDTree KV compaction needs one stored state per token: got "
+                f"{cache.shape[2]} state(s) for a kernel block of "
+                f"{kernel_block_size} token(s)."
+            )
+        index = indices.get(cache.device)
+        if index is None:
+            index = (
+                async_tensor_h2d(src_blocks, device=cache.device),
+                async_tensor_h2d(src_offsets, device=cache.device),
+                async_tensor_h2d(dst_blocks, device=cache.device),
+                async_tensor_h2d(dst_offsets, device=cache.device),
+            )
+            indices[cache.device] = index
+        src_blocks_t, src_offsets_t, dst_blocks_t, dst_offsets_t = index
+        # The gathered source is a fresh tensor, so overlapping source and
+        # destination slots are safe.
+        cache[dst_blocks_t, :, dst_offsets_t] = cache[src_blocks_t, :, src_offsets_t]
+
+
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:
     """Whether every request in the batch has the same query length.
 

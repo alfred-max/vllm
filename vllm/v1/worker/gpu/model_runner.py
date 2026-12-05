@@ -84,7 +84,7 @@ from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -199,12 +199,15 @@ from vllm.v1.worker.utils import (
     KVBlockZeroer,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
+    copy_kv_cache_slots_inplace,
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 if TYPE_CHECKING:
     from vllm.v1.spec_decode.ddtree.payload import DDTreeDraftPayload
+    from vllm.v1.spec_decode.ddtree.runtime import DDTreeStepOutcome
+    from vllm.v1.spec_decode.ddtree.tree_rows import DDTreeVerifyStep
 
 logger = init_logger(__name__)
 
@@ -342,9 +345,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # an explicit opt-in rather than a side effect of the method name.
         self._ddtree_verify_tree = envs.VLLM_DDTREE_VERIFY_TREE
         self._ddtree_attn_metadata = None
+        # This step's verification plan, its per-row target argmax, and the
+        # one-shot logs. All reset per step.
+        self._ddtree_step: "DDTreeVerifyStep | None" = None
+        self._ddtree_row_top1: torch.Tensor | None = None
         self._ddtree_verify_reported = False
         self._ddtree_skip_reported = False
         self._ddtree_flat_reported = False
+        self._ddtree_mask_support_checked = False
+        self._ddtree_flat_mismatch_reported = False
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -1654,13 +1663,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._ddtree_row_layout_checked = True
             self._check_ddtree_row_layout(req_ids, idx_mapping, query_start_loc)
 
-        # Tree verification is opt-in and only wired for a flat tree so far, so
-        # this normally leaves metadata None and the batch is verified as a chain.
+        # Tree verification is planned in `execute_model`, after slot mapping
+        # exists: a tree's rows are laid out using linear positions (one row, one
+        # KV slot) while RoPE positions follow node depth, so the order matters.
         self._ddtree_attn_metadata = None
-        if self._ddtree_verify_tree and self._ddtree_active:
-            self._ddtree_attn_metadata = self._build_ddtree_attn_metadata(
-                req_ids, query_start_loc_np
-            )
+        self._ddtree_step = None
+        self._ddtree_row_top1 = None
 
         fast_prefill = None
         if self.fast_prefill is not None:
@@ -1817,6 +1825,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         sampler_output: SamplerOutput | None
+        if self._ddtree_step is not None:
+            # A greedy tree walk follows the target's argmax at every verifier
+            # row, not just along the draft chain, so keep one token per row.
+            self._ddtree_row_top1 = self._capture_ddtree_row_top1(logits, input_batch)
         if input_batch.num_reqs == 0:
             # This rank owns no requests this step. It contributes an
             # all-padding block to the gather below.
@@ -1853,6 +1865,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert sampler_output is not None
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+    def _capture_ddtree_row_top1(
+        self, logits: torch.Tensor, input_batch: InputBatch
+    ) -> torch.Tensor:
+        """The target's argmax token at every verifier row.
+
+        Logits exist only for the rows in `logits_indices`, so scatter them back
+        into row space; the tree walk needs a token per row, including sibling
+        rows the sampler never looks at.
+        """
+
+        row_top1 = torch.full(
+            (input_batch.num_tokens,), -1, dtype=torch.int64, device=logits.device
+        )
+        row_top1.index_copy_(
+            0,
+            input_batch.logits_indices[: logits.shape[0]],
+            logits.argmax(dim=-1),
+        )
+        return row_top1
 
     def postprocess_sampled(
         self,
@@ -2000,6 +2032,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
+            # Slot mapping above is derived from the linear row positions, so a
+            # tree row keeps its own KV slot; only afterwards may the depth-based
+            # RoPE positions replace them. Both rewrites and the mask land here.
+            self._prepare_ddtree_verify_step(input_batch, batch_desc)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2368,6 +2404,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
 
+        # A tree's accepted path is not what the sampler decided for that
+        # request, so replace its counts and tokens before anything reads them,
+        # and commit the path's KV before the next step reads the cache.
+        self._apply_ddtree_step(
+            sampler_output,
+            num_sampled,
+            num_rejected,
+            slot_mappings_by_layer,
+        )
+
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
             self.pp_handler.broadcast(
@@ -2693,14 +2739,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logger.info(
                 "DDTree row layout matches plan_tree_rows for %d flat request(s): "
                 "anchor + nodes at depth positions, tokens identical. "
-                "%d branched tree(s) still need position overrides.",
+                "%d branched tree(s) need the token and position rewrites.",
                 checked,
                 branched,
             )
         elif branched:
             logger.info(
                 "DDTree row layout: %d branched tree(s) reached the batch; their "
-                "positions need overriding before they can be verified.",
+                "tokens and positions are rewritten before they are verified.",
                 branched,
             )
             if first_branched is not None:
@@ -2717,114 +2763,439 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     slots,
                 )
 
-    def _build_ddtree_attn_metadata(
-        self,
-        req_ids: list[str],
-        query_start_loc_np: np.ndarray,
-    ) -> "DDTreeAttnMetadata | None":
-        """Parent rows for the trees this batch verifies.
+    def _prepare_ddtree_verify_step(
+        self, input_batch: InputBatch, batch_desc: BatchDescriptor
+    ) -> None:
+        """Plan this step's tree verification, and wire the batch for it.
 
-        Runs on the host with no device sync: the payloads are already in this
-        worker and the row starts are a CPU array. Only a flat tree is accepted
-        for now -- a branched one needs the tree-aware sampler and KV compaction
-        to be wired, and verifying it as a chain would answer the wrong question,
-        so it fails loudly instead.
+        Runs after `prepare_attn`, so every row already owns the KV slot of its
+        linear position. A branched tree needs three things the batch does not
+        have on its own: its node tokens in its rows, RoPE positions that follow
+        node depth, and an ancestor-only mask. All three are applied here, in
+        that order, and only for requests whose tree exactly fills the draft
+        rows the scheduler gave them.
 
-        Raises:
-            NotImplementedError: If a branched tree reached the batch.
-            RuntimeError: If a request has too few rows for its tree.
+        Requests that are not verified keep their flat chain, so a mixed batch
+        needs no special case: the sampler verifies a chain for them and
+        `_apply_ddtree_step` reports `decided == False`.
         """
 
-        from vllm.v1.spec_decode.ddtree.attn import DDTreeAttnMetadata
-        from vllm.v1.spec_decode.ddtree.parent_metadata import (
-            full_parent_ids_from_payload,
+        self._ddtree_attn_metadata = None
+        self._ddtree_step = None
+        self._ddtree_row_top1 = None
+        if not (self._ddtree_verify_tree and self._ddtree_active):
+            return
+        num_reqs = input_batch.num_reqs
+        if not any(
+            req_id in self._ddtree_active
+            for req_id in input_batch.req_ids[:num_reqs]
+        ):
+            return
+        reason = self._ddtree_verify_blocker(input_batch, batch_desc)
+        if reason is not None:
+            self._report_ddtree_skip(reason)
+            return
+
+        from vllm.v1.spec_decode.ddtree.tree_rows import plan_verify_step
+
+        step = plan_verify_step(
+            req_ids=input_batch.req_ids[:num_reqs],
+            payload_by_req_id=self._ddtree_active,
+            num_scheduled_tokens=[
+                int(rows) for rows in input_batch.num_scheduled_tokens[:num_reqs]
+            ],
+            draft_tokens=self.req_states.draft_tokens[input_batch.idx_mapping].tolist(),
+            anchor_positions=[
+                int(self.req_states.num_computed_tokens_np[index])
+                for index in input_batch.idx_mapping_np
+            ],
         )
-
-        rows: list[tuple[int, ...]] = []
-        counts: list[int] = []
-        width = 1
-        skipped = 0
-        used_any = False
-        all_flat_and_used = False
-        for index, req_id in enumerate(req_ids):
-            payload = self._ddtree_active.get(req_id)
-            if payload is None:
-                rows.append(())
-                counts.append(0)
-                continue
-            if not payload.is_flat_chain():
-                raise NotImplementedError(
-                    "DDTree tree verification is wired for a flat tree only: "
-                    f"request {req_id} has a branched tree "
-                    f"({payload.num_tree_nodes} nodes). Set "
-                    "ddtree_chain_seed=true and ddtree_budget=num_speculative_"
-                    "tokens, or unset VLLM_DDTREE_VERIFY_TREE. Verifying a "
-                    "branched tree as a chain would produce wrong tokens."
+        if not step.any_verified:
+            self._report_ddtree_skip("no tree matched the draft rows it would verify")
+            return
+        if step.branched:
+            if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                # A full graph replays the BlockMask built when it was captured,
+                # so the tree's ancestor mask would not take effect.
+                self._report_ddtree_skip(
+                    "full CUDA graphs replay a captured attention mask"
                 )
-            start = int(query_start_loc_np[index])
-            end = int(query_start_loc_np[index + 1])
-            if end - start < 1 + payload.num_tree_nodes:
-                # This step scheduled fewer rows than the tree covers: a warmup
-                # or skip-drafts step, or dynamic SD dropping k. There is nothing
-                # to verify the tree against, so this request falls back to chain
-                # verification instead of failing the whole step.
-                rows.append(())
-                counts.append(0)
-                skipped += 1
-                continue
-            parents = full_parent_ids_from_payload(payload)
-            rows.append(parents)
-            counts.append(payload.num_tree_nodes)
-            width = max(width, len(parents))
-            if not used_any:
-                used_any = True
-                all_flat_and_used = payload.is_flat_chain()
-            else:
-                all_flat_and_used = all_flat_and_used and payload.is_flat_chain()
+                return
+            self._require_ddtree_tree_mask()
 
-        if not any(counts):
-            # No request could be verified as a tree this step.
-            if skipped and not self._ddtree_skip_reported:
-                self._ddtree_skip_reported = True
-                logger.info(
-                    "DDTree: %d request(s) had too few rows for their tree this "
-                    "step and were verified as a chain instead.",
-                    skipped,
-                )
-            return None
-
-        if all_flat_and_used:
+        self._ddtree_step = step
+        if not step.branched:
             # A flat tree's ancestor-visible set is exactly the causal mask: one
             # child per depth means the parent chain is 1..q_rel-1, so adding the
-            # anchor and the prefix gives 0..q_rel. Substituting a mask here would
-            # recompute an identity, and a bug in that recomputation silently
-            # corrupts every draft row. So a flat tree keeps the causal mask; the
-            # tree mask is only needed once a branch exists.
+            # anchor and the prefix gives 0..q_rel. Substituting a mask there
+            # would recompute an identity, and a bug in that recomputation
+            # silently corrupts every draft row. Its rows also already carry its
+            # tokens at its positions, so the batch needs no rewrite at all.
             if not self._ddtree_flat_reported:
                 self._ddtree_flat_reported = True
                 logger.info(
                     "DDTree: every tree this step is flat, so the causal mask is "
                     "already exact; skipping the tree mask. Parent rows would be "
                     "%s (slot 0 is the anchor).",
-                    list(rows[0]) if rows else [],
+                    list(step.parent_ids[0]) if step.parent_ids else [],
                 )
-            return None
+            return
 
-        padded = [row + (-1,) * (width - len(row)) for row in rows]
-        metadata = DDTreeAttnMetadata(
-            parent_ids=torch.tensor(padded, dtype=torch.int32),
-            num_tree_tokens_cpu=torch.tensor(counts, dtype=torch.int32),
-        )
+        self._write_ddtree_rows(input_batch, step)
+        self._ddtree_attn_metadata = self._build_ddtree_attn_metadata(step)
         if not self._ddtree_verify_reported:
             self._ddtree_verify_reported = True
             logger.info(
-                "DDTree tree verification active: %d request(s), first parent "
-                "slots %s (slot 0 is the anchor). Output must match the "
-                "chain-verified run for a flat tree.",
-                len(req_ids),
-                list(padded[0]) if padded else [],
+                "DDTree tree verification active: %d request(s) verify a "
+                "branched tree; first parent slots %s (slot 0 is the anchor).",
+                sum(1 for payload in step.payloads if payload is not None),
+                list(step.parent_ids[0]) if step.parent_ids else [],
             )
-        return metadata
+
+    def _ddtree_verify_blocker(
+        self, input_batch: InputBatch, batch_desc: BatchDescriptor
+    ) -> str | None:
+        """Why this batch cannot be verified as trees, or None if it can.
+
+        Each of these makes a tree verifier answer a different question than the
+        one it can answer correctly, so the step falls back to chain
+        verification instead of guessing. Greedy acceptance also commits the
+        target's argmax, which is only the request's distribution when it asked
+        for greedy sampling.
+        """
+
+        if self.pp_handler is not None:
+            return "pipeline parallelism"
+        if self.pcp_manager is not None or self.dcp_size > 1:
+            return "context parallelism"
+        if self.batch_sharder is not None:
+            return "batch-sharded sampling"
+        if batch_desc.num_ubatches > 1:
+            return "micro-batching"
+        if self.adaptive_verification is not None:
+            return "adaptive verification"
+        if self.sampler is None:
+            return "no sampler"
+        if self.sampler.return_sampling_mask:
+            return "sampling masks"
+        if self.model_config.uses_mrope:
+            return "mrope positions"
+        if any(
+            not isinstance(spec, AttentionSpec)
+            for group in self.kv_cache_config.kv_cache_groups
+            for spec in group.distinct_specs
+        ):
+            # Recurrent state has to follow the tree too, and no kernel does.
+            return "recurrent (hybrid) layers"
+        idx_mapping_np = input_batch.idx_mapping_np
+        sampling_states = self.sampler.sampling_states
+        if bool(np.any(sampling_states.temperature.np[idx_mapping_np] != 0.0)):
+            return "non-greedy sampling"
+        if sampling_states.max_num_logprobs(idx_mapping_np) > 0:
+            # A tree commits tokens the sampler never sampled, so their logprobs
+            # would describe different tokens.
+            return "requested logprobs"
+        if bool(np.any(self.sampler.needs_logits_processing[idx_mapping_np])):
+            # Penalties and top-k/top-p run inside the sampler, so its argmax
+            # would not be the argmax of the logits the tree walks.
+            return "logits processors"
+        return None
+
+    def _report_ddtree_skip(self, reason: str) -> None:
+        """Say once why tree verification is inactive, then stay quiet."""
+
+        if self._ddtree_skip_reported:
+            return
+        self._ddtree_skip_reported = True
+        logger.info("DDTree tree verification inactive: %s.", reason)
+
+    def _require_ddtree_tree_mask(self) -> None:
+        """Fail unless every attention backend can express the tree mask.
+
+        A backend without tree support would verify the tree as a chain, which
+        hands a query a sibling branch's KV. That has no symptom besides wrong
+        tokens, so it raises instead of degrading.
+        """
+
+        if self._ddtree_mask_support_checked:
+            return
+        from vllm.v1.spec_decode.ddtree.attn import builder_supports_tree_mask
+
+        unsupported: set[str] = set()
+        packed: set[str] = set()
+        for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            if not any(
+                isinstance(spec, AttentionSpec) for spec in group.distinct_specs
+            ):
+                continue
+            for attn_group in self.attn_groups[group_id]:
+                if not isinstance(attn_group.kv_cache_spec, AttentionSpec):
+                    continue
+                if not builder_supports_tree_mask(attn_group.get_metadata_builder(0)):
+                    unsupported.update(attn_group.layer_names)
+                if attn_group.kernel_block_stride:
+                    packed.update(attn_group.layer_names)
+
+        if unsupported:
+            raise RuntimeError(
+                "DDTree branched tree verification needs an attention backend "
+                "whose metadata builder accepts ddtree_parent_ids/"
+                "ddtree_num_tree_tokens_cpu (flex attention does); these layers "
+                f"do not: {sorted(unsupported)}. Run with "
+                "--attention-backend FLEX_ATTENTION or set "
+                "ddtree_disable_tree_verify=true."
+            )
+        if packed:
+            # Compaction addresses kernel blocks within a scheduler block; a
+            # packed cache interleaves other layers' pages between them.
+            raise NotImplementedError(
+                "DDTree branched tree verification does not support a packed KV "
+                f"cache layout: {sorted(packed)}."
+            )
+        self._ddtree_mask_support_checked = True
+
+    def _write_ddtree_rows(
+        self, input_batch: InputBatch, step: "DDTreeVerifyStep"
+    ) -> None:
+        """Put a branched tree's tokens and depth-based positions in its rows.
+
+        Both rewrites happen after slot mapping, which was computed from the
+        linear row positions: a tree row must keep its own KV slot even when it
+        shares its RoPE position with a sibling.
+        """
+
+        device = input_batch.input_ids.device
+        if step.token_overrides:
+            input_batch.input_ids[
+                torch.tensor(
+                    [row for row, _ in step.token_overrides],
+                    dtype=torch.long,
+                    device=device,
+                )
+            ] = torch.tensor(
+                [token for _, token in step.token_overrides],
+                dtype=input_batch.input_ids.dtype,
+                device=device,
+            )
+        if step.position_overrides:
+            input_batch.positions[
+                torch.tensor(
+                    [row for row, _ in step.position_overrides],
+                    dtype=torch.long,
+                    device=device,
+                )
+            ] = torch.tensor(
+                [position for _, position in step.position_overrides],
+                dtype=input_batch.positions.dtype,
+                device=device,
+            )
+
+    def _build_ddtree_attn_metadata(
+        self, step: "DDTreeVerifyStep"
+    ) -> "DDTreeAttnMetadata | None":
+        """Parent rows the tree mask needs, or None when no tree branches."""
+
+        if not step.branched:
+            return None
+        from vllm.v1.spec_decode.ddtree.attn import DDTreeAttnMetadata
+
+        return DDTreeAttnMetadata(
+            parent_ids=torch.tensor(step.parent_ids, dtype=torch.int32),
+            num_tree_tokens_cpu=torch.tensor(step.num_tree_tokens, dtype=torch.int32),
+        )
+
+    def _ddtree_attention_groups(self) -> list[tuple[int, list[str]]]:
+        """KV cache groups holding attention layers, with those layer names."""
+
+        groups: list[tuple[int, list[str]]] = []
+        for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            layers = [
+                name
+                for name, spec in group.kv_cache_specs.items()
+                if isinstance(spec, AttentionSpec)
+            ]
+            if layers:
+                groups.append((group_id, layers))
+        return groups
+
+    def _apply_ddtree_step(
+        self,
+        sampler_output: SamplerOutput,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        slot_mappings_by_layer: dict[str, torch.Tensor] | None,
+    ) -> None:
+        """Commit the paths a tree verified, replacing the sampler's decision.
+
+        Acceptance, counts and KV moves are applied together, because any one of
+        them alone is wrong: counts without tokens commit the sampler's chain,
+        and tokens without the moves read a different branch's KV next step.
+
+        A slot number belongs to one KV cache group, so the outcome is computed
+        once per attention group against that group's own slot mapping. The
+        decisions must agree across groups; that is checked, not assumed.
+        """
+
+        step = self._ddtree_step
+        row_top1 = self._ddtree_row_top1
+        self._ddtree_step = None
+        self._ddtree_row_top1 = None
+        if step is None or row_top1 is None or not step.any_verified:
+            return
+        if slot_mappings_by_layer is None:
+            raise RuntimeError(
+                "DDTree verified a tree this step but the batch has no slot "
+                "mapping, so the accepted path's KV cannot be committed."
+            )
+
+        from vllm.v1.spec_decode.ddtree.runtime import build_step_outcome
+
+        row_argmax = [int(token) for token in row_top1.tolist()]
+        decisions: list[DDTreeStepOutcome] = []
+        copies: dict[int, tuple[tuple[int, int], ...]] = {}
+        for group_id, layer_names in self._ddtree_attention_groups():
+            slot_mapping = slot_mappings_by_layer.get(layer_names[0])
+            if slot_mapping is None:
+                raise RuntimeError(
+                    f"DDTree needs the slot mapping of {layer_names[0]} to commit "
+                    "a tree path, but the batch has none."
+                )
+            row_slots = [
+                int(slot) for slot in slot_mapping[: len(row_argmax)].tolist()
+            ]
+
+            def slot_for_position(
+                request: int,
+                position: int,
+                *,
+                plan: "DDTreeVerifyStep" = step,
+                slots: list[int] = row_slots,
+            ) -> int:
+                offset = position - plan.anchor_positions[request]
+                if offset < 0 or offset > plan.draft_widths[request]:
+                    raise ValueError(
+                        f"committed position {position} is outside request "
+                        f"{plan.req_ids[request]}'s verifier rows"
+                    )
+                return slots[plan.anchor_rows[request] + offset]
+
+            outcome = build_step_outcome(
+                payloads=step.payloads,
+                anchor_rows=step.anchor_rows,
+                anchor_positions=step.anchor_positions,
+                row_argmax=row_argmax,
+                row_slots=row_slots,
+                slot_for_position=slot_for_position,
+                draft_widths=step.draft_widths,
+            )
+            decisions.append(outcome)
+            copies[group_id] = outcome.kv_copies
+
+        outcome = decisions[0]
+        for other in decisions[1:]:
+            if (
+                other.decided != outcome.decided
+                or other.accepted_token_ids != outcome.accepted_token_ids
+                or other.bonus_token_ids != outcome.bonus_token_ids
+                or other.num_sampled != outcome.num_sampled
+                or other.num_rejected != outcome.num_rejected
+            ):
+                raise RuntimeError(
+                    "DDTree path acceptance differs across KV cache groups; the "
+                    "target's per-row argmax cannot depend on the group."
+                )
+
+        decided = [index for index, flag in enumerate(outcome.decided) if flag]
+        if not step.branched:
+            self._check_ddtree_flat_outcome(
+                step, outcome, decided, num_sampled, num_rejected
+            )
+            return
+        if decided:
+            index_tensor = torch.tensor(
+                decided, dtype=torch.long, device=num_sampled.device
+            )
+            num_sampled[index_tensor] = torch.tensor(
+                [outcome.num_sampled[index] for index in decided],
+                dtype=num_sampled.dtype,
+                device=num_sampled.device,
+            )
+            num_rejected[index_tensor] = torch.tensor(
+                [outcome.num_rejected[index] for index in decided],
+                dtype=num_rejected.dtype,
+                device=num_rejected.device,
+            )
+            sampled_token_ids = sampler_output.sampled_token_ids
+            for index in decided:
+                tokens = list(outcome.accepted_token_ids[index])
+                if outcome.bonus_token_ids[index] >= 0:
+                    tokens.append(outcome.bonus_token_ids[index])
+                sampled_token_ids[index, : len(tokens)] = torch.tensor(
+                    tokens,
+                    dtype=sampled_token_ids.dtype,
+                    device=sampled_token_ids.device,
+                )
+        for group_id, pairs in copies.items():
+            if not pairs:
+                continue
+            group = self.kv_cache_config.kv_cache_groups[group_id]
+            caches = [
+                cache
+                for name in group.layer_names
+                if (cache := getattr(self, "kv_caches_by_layer", {}).get(name))
+                is not None
+            ]
+            # The cache views were built with the group's kernel block size, and
+            # that is the size the slot mapping's block offsets are in.
+            kernel_block_sizes = getattr(self, "kernel_block_sizes", None)
+            kernel_block_size = group.block_size
+            if kernel_block_sizes is not None and group_id < len(kernel_block_sizes):
+                kernel_block_size = kernel_block_sizes[group_id]
+            copy_kv_cache_slots_inplace(
+                caches,
+                pairs,
+                kernel_block_size=kernel_block_size,
+            )
+
+    def _check_ddtree_flat_outcome(
+        self,
+        step: "DDTreeVerifyStep",
+        outcome: "DDTreeStepOutcome",
+        decided: list[int],
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+    ) -> None:
+        """Compare a flat tree's outcome with the engine's own verification.
+
+        A flat tree accepts exactly the prefix the chain path accepts and needs
+        no KV move, so its outcome must equal the sampler's. This mode therefore
+        observes instead of rewriting: a disagreement means the host-side walk
+        and the engine disagree, and overwriting on that evidence would be the
+        wrong move.
+        """
+
+        if not decided or self._ddtree_flat_mismatch_reported:
+            return
+        sampled = num_sampled.tolist()
+        rejected = num_rejected.tolist()
+        for index in decided:
+            if (
+                int(sampled[index]) == outcome.num_sampled[index]
+                and int(rejected[index]) == outcome.num_rejected[index]
+            ):
+                continue
+            self._ddtree_flat_mismatch_reported = True
+            logger.warning(
+                "DDTree flat tree disagreement for %s: the engine verified "
+                "%d sample(s) and %d rejected row(s), the host-side walk %d and "
+                "%d. The engine's result is kept.",
+                step.req_ids[index],
+                int(sampled[index]),
+                int(rejected[index]),
+                outcome.num_sampled[index],
+                outcome.num_rejected[index],
+            )
+            return
 
     def _promote_ddtree_payloads(self) -> None:
         """Take the payloads the drafter just built as this step's trees.

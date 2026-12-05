@@ -15,12 +15,14 @@ from vllm.v1.spec_decode.ddtree.compact import (
     validate_accepted_path,
 )
 from vllm.v1.spec_decode.ddtree.payload import DDTreeDraftPayload
+from vllm.v1.spec_decode.ddtree.runtime import build_step_outcome
 from vllm.v1.spec_decode.ddtree.tree_rows import (
     NOT_A_TREE_NODE,
     PREFIX_PARENT_ROW,
     ancestor_rows,
     plan_parent_rows,
     plan_tree_rows,
+    plan_verify_step,
     visibility_pairs,
 )
 
@@ -312,3 +314,174 @@ def test_accepted_rows_and_tokens() -> None:
     assert acceptance.accepted_tokens(
         [_branched_payload(), _chain_payload()]
     ) == ((11, 21), (11,))
+
+
+def _verify_step(
+    req_ids: list[str],
+    payloads: dict[str, DDTreeDraftPayload],
+    rows: list[int],
+    drafts: list[list[int]],
+    anchors: list[int],
+):
+    return plan_verify_step(
+        req_ids=req_ids,
+        payload_by_req_id=payloads,
+        num_scheduled_tokens=rows,
+        draft_tokens=drafts,
+        anchor_positions=anchors,
+    )
+
+
+def test_verify_step_rewrites_a_branched_tree() -> None:
+    # Rows: [anchor, 11, 12, 21]. 11 and 12 are root children, 21 is 11's child.
+    step = _verify_step(
+        ["r0"], {"r0": _branched_payload()}, [4], [[11, 12, 21]], [100]
+    )
+
+    assert step.any_verified
+    assert step.branched
+    assert step.anchor_rows == (0,)
+    assert step.draft_widths == (3,)
+    # Every node row needs its own token; the batch was scheduled with the
+    # drafter's chain, which for a branches-first tree is the same token order
+    # here but not necessarily a path.
+    assert step.token_overrides == ((1, 11), (2, 12), (3, 21))
+    # 12 moves from row position 102 back to its depth position 101, and 21 from
+    # 103 to 102.
+    assert step.position_overrides == ((2, 101), (3, 102))
+    # Slot 0 is the anchor, root children read it, and 21 reads slot 1.
+    assert step.parent_ids == ((-1, 0, 0, 1),)
+    assert step.num_tree_tokens == (3,)
+
+
+def test_verify_step_leaves_a_flat_tree_alone() -> None:
+    step = _verify_step(["r0"], {"r0": _chain_payload()}, [4], [[11, 21, 31]], [100])
+
+    assert step.any_verified
+    assert not step.branched
+    # A flat tree's rows already carry its tokens at its depth positions, so it
+    # must not be rewritten: that is what keeps output identical to the chain.
+    assert step.token_overrides == ()
+    assert step.position_overrides == ()
+    assert step.num_tree_tokens == (3,)
+
+
+def test_verify_step_falls_back_when_the_tree_is_wider_than_the_rows() -> None:
+    # The request carries four draft rows, the tree only three nodes.
+    step = _verify_step(
+        ["r0"], {"r0": _branched_payload()}, [5], [[11, 12, 21, 31]], [100]
+    )
+
+    assert not step.any_verified
+    assert step.payloads == (None,)
+    assert step.num_tree_tokens == (0,)
+    assert step.token_overrides == ()
+
+
+def test_verify_step_falls_back_when_the_drafts_changed() -> None:
+    # The tree was built for a chain the row no longer carries.
+    step = _verify_step(
+        ["r0"], {"r0": _branched_payload()}, [4], [[11, 99, 98]], [100]
+    )
+
+    assert not step.any_verified
+    assert step.payloads == (None,)
+
+
+def test_verify_step_aligns_rows_in_a_mixed_batch() -> None:
+    step = _verify_step(
+        ["r0", "r1"],
+        {"r0": _branched_payload()},
+        [4, 3],
+        [[11, 12, 21], [41, 42]],
+        [100, 200],
+    )
+
+    assert step.payloads[0] is not None
+    assert step.payloads[1] is None
+    assert step.anchor_rows == (0, 4)
+    assert step.num_tree_tokens == (3, 0)
+    assert len(step.parent_ids[0]) == len(step.parent_ids[1]) == 4
+    assert step.parent_ids[1][3] == PREFIX_PARENT_ROW
+    # The chain request keeps its layout; only the tree request moves.
+    assert all(row < 4 for row, _ in step.token_overrides)
+    assert all(row < 4 for row, _ in step.position_overrides)
+
+
+def test_verify_step_pads_a_row_that_is_not_a_speculative_tail() -> None:
+    # A prefill chunk: many rows, four draft tokens. It cannot be a tree (a tree
+    # must fill its rows) and its extra rows carry no draft, so they only need to
+    # keep the plan row-aligned.
+    step = _verify_step(["r0"], {}, [8], [[11, 12, 21, 31]], [100])
+
+    assert not step.any_verified
+    assert step.draft_widths == (7,)
+    assert step.num_tree_tokens == (0,)
+    assert step.token_overrides == ()
+
+
+def test_flat_tree_outcome_matches_chain_verification() -> None:
+    step = _verify_step(["r0"], {"r0": _chain_payload()}, [4], [[11, 21, 31]], [100])
+    row_slots = [900, 901, 902, 903]
+
+    outcome = build_step_outcome(
+        payloads=step.payloads,
+        anchor_rows=step.anchor_rows,
+        anchor_positions=step.anchor_positions,
+        row_argmax=[11, 21, 99, 0],
+        row_slots=row_slots,
+        slot_for_position=_slot_for_row_slot(step, row_slots),
+        draft_widths=step.draft_widths,
+    )
+
+    # A chain accepts the matching prefix plus one bonus token, which is exactly
+    # what the engine's own verification counts.
+    assert outcome.decided == (True,)
+    assert outcome.accepted_token_ids == ((11, 21),)
+    assert outcome.bonus_token_ids == (99,)
+    assert outcome.num_sampled == (3,)
+    assert outcome.num_rejected == (1,)
+    # Every accepted token is already at its committed position.
+    assert outcome.kv_copies == ((901, 901), (902, 902))
+
+
+def test_branched_outcome_moves_the_accepted_branch_into_place() -> None:
+    step = _verify_step(
+        ["r0"], {"r0": _branched_payload()}, [4], [[11, 12, 21]], [100]
+    )
+    row_slots = [900, 901, 902, 903]
+
+    outcome = build_step_outcome(
+        payloads=step.payloads,
+        anchor_rows=step.anchor_rows,
+        anchor_positions=step.anchor_positions,
+        # The target picks 11 at the anchor, then 21 at 11's row: a branch that
+        # row order does not describe.
+        row_argmax=[11, 21, 0, 99],
+        row_slots=row_slots,
+        slot_for_position=_slot_for_row_slot(step, row_slots),
+        draft_widths=step.draft_widths,
+    )
+
+    assert outcome.accepted_token_ids == ((11, 21),)
+    assert outcome.bonus_token_ids == (99,)
+    assert outcome.num_sampled == (3,)
+    assert outcome.num_rejected == (1,)
+    # 11 stays at slot 901 (position 101). 21 was written to row 3's slot 903
+    # and commits at position 102, which is row 1's slot 901's position.
+    assert outcome.kv_copies == ((901, 901), (903, 902))
+
+
+def _slot_for_row_slot(step, row_slots: list[int]):
+    """Resolve a committed position through the batch's own row slots.
+
+    The runner does exactly this: position ``anchor + d`` is row offset ``d`` of
+    the same request, so its slot is already known from the row's slot mapping.
+    """
+
+    def slot_for_position(request: int, position: int) -> int:
+        offset = position - step.anchor_positions[request]
+        assert 0 <= offset <= step.draft_widths[request]
+        return row_slots[step.anchor_rows[request] + offset]
+
+    return slot_for_position

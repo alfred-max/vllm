@@ -372,27 +372,27 @@ Working now:
 
 - The DDTree algorithm: tree build, payloads, verifier metadata and mask, greedy
   verification, state-replay parent rows.
-- `method="dflash_ddtree"` is accepted by config, produces a speculator, and the
-  DFlash drafter publishes per-request tree payloads through
+- `method="dspark_ddtree"` is accepted by config, produces a speculator, and the
+  DSpark drafter publishes per-request tree payloads through
   `take_ddtree_payloads()`.
 - `budget`, `top_k`, `chain_seed`, `tree_mode` are honored; `ddtree_disable_tree_verify`
-  degrades cleanly to flat DFlash.
+  degrades cleanly to flat DSpark.
+- With `VLLM_DDTREE_VERIFY_TREE=1`: tree rows carry the tree's tokens at depth-based
+  positions, a branched tree gets the flex ancestor-only mask, and the accepted path
+  is committed -- tokens, sampled/rejected counts, and the KV move that follows a
+  branch -- in one runner hook (see "Tree-row wiring" and "Committing the accepted
+  path").
 
-Not wired yet (this is the remaining integration, previously scoped as the
-second step):
+Not wired yet:
 
-- No consumer of `take_ddtree_payloads()`: the runner does not yet build
-  tree-row attention metadata, override tree-node positions, or compact accepted
-  KV/state. Until it does, payloads are built and dropped and decoding is
-  numerically identical to `method="dflash"`.
-- No tree attention mask in a GPU backend. `make_prefill_tree_attention_mask`
-  is the eager oracle; a fast backend needs an ancestor-only mask (or a
-  prefill/verify kernel) here.
-- No hybrid/recurrent (Mamba, GDN) tree state. `parent_metadata` defines the
-  contract but no kernel consumes it, so branched trees must not be verified on
-  hybrid models.
-- No non-greedy (rejection-sampling) tree verification; the ported verifier is
-  greedy.
+- Hybrid/recurrent (Mamba, GDN) tree state. `parent_metadata` defines the contract
+  but no kernel consumes it, so a branched tree is refused on a hybrid model.
+- Non-greedy (rejection-sampling) tree verification; the ported verifier is greedy,
+  and the runner only verifies requests whose temperature is 0.
+- Drafter-side context compaction and a scheduler row budget (see "What the runner
+  refuses").
+- `make_prefill_tree_attention_mask` is still the eager oracle only; verification
+  uses the flex mask, so a non-flex target backend raises rather than falling back.
 
 ## Stage 2: verifier side
 
@@ -448,7 +448,9 @@ payload node ``i``. Positions are depth based, so siblings share a position and
 an ancestor-only mask is sufficient. Requests without a payload are laid out as a
 linear chain, so a mixed batch needs no special case. `visibility_pairs` gives the
 ``(query_row, key_row)`` pairs a tree mask must allow; `ancestor_rows` gives one
-row's in-batch ancestors.
+row's in-batch ancestors. `plan_verify_step` selects which payloads this step can
+verify and emits the batch rewrites (`token_overrides`, `position_overrides`,
+`parent_ids`); see "Tree-row wiring".
 
 **`ddtree/compact.py`** turns an accepted path into KV copies.
 `validate_accepted_path` rejects anything that is not a contiguous downward path,
@@ -461,22 +463,35 @@ and left rejected branches' KV in place.
 Both are pure Python, so they are unit tested without torch
 (`tests/v1/spec_decode/test_ddtree_tree_rows.py`).
 
-### The structural blocker for wiring them in
+### The structural blocker for wiring them in (resolved for budget == k)
 
-Stage 2 cannot be completed inside the runner alone. The scheduler decides both
-the number of speculative rows per request and the token ids those rows carry,
-and it passes them back through `SchedulerOutput.scheduled_spec_decode_tokens`.
-A tree verifier needs:
+The scheduler decides both the number of speculative rows per request and the token
+ids those rows carry, and it passes them back through
+`SchedulerOutput.scheduled_spec_decode_tokens`. A tree verifier wants
 
-1. ``budget`` rows per request rather than ``num_speculative_tokens`` (they
-   coincide only when the tree is budget-limited to the chain length), and
+1. ``budget`` rows per request rather than ``num_speculative_tokens`` (they coincide
+   when the tree is budget-limited to the chain length), and
 2. the rows to carry **tree node tokens**, not the flat chain tokens.
 
-So a request verified as a tree must have had its rows allocated as tree rows.
-This is exactly why the reference fork changes `DraftTokenIds` (outputs),
-`scheduler.py`, and `SchedulerOutput`: the payload has to travel
-propose -> worker -> scheduler -> runner, and the scheduler has to schedule the
-tree's nodes.
+The reference fork resolves both by routing the payload through `DraftTokenIds` and
+`scheduler.py`. That is a large contract -- a whole tree across the worker RPC, and
+machinery for the async-scheduling order -- and it is not needed for the row count
+as long as ``ddtree_budget == num_speculative_tokens``, which is the default and the
+only shape the topology can fill anyway.
+
+So this port takes the other fork of the same decision space:
+
+- A tree is verified only when its node count **equals** the request's scheduled
+  draft rows (`plan_verify_step`). Then the batch already has exactly the rows the
+  tree needs and the scheduler never has to know about trees.
+- Those rows are rewritten in place: node tokens into `input_ids`, and depth-based
+  RoPE positions into `positions` *after* slot mapping was computed from the linear
+  ones. The scheduler's own token list stays the flat chain; the drafter's payload
+  is still the source of truth for what is verified, and the row/prefix check is
+  what proves the tree belongs to these drafts.
+
+A wider budget therefore needs the scheduler change (still missing), and anything
+narrower falls back to chain verification. Both are safe; neither is silent.
 
 ### Row-layout check (done)
 
@@ -488,8 +503,8 @@ assumption the wiring rests on: that a request's target rows are already
 It runs once, compares against the real `input_ids` and `positions` of the first
 decode step that has payloads, and changes no tensor. A flat tree must match on
 both positions and tokens; a branched tree is only counted, because its siblings
-share a position and therefore *need* overriding -- reporting that count is the
-evidence that the override is required.
+share a position and therefore *need* overriding -- which is now what
+`_write_ddtree_rows` does.
 
 This is worth doing separately: if the assumption were wrong, every later step
 (substitute tokens, override positions, mask, compaction) would be built on a
@@ -522,9 +537,10 @@ batch keeps its causal rows.
 
 The cost of this choice: DDTree verification **requires flex attention as the
 target's attention backend**. That is a real deployment constraint, not a
-footnote -- with flashinfer or flash_attn the tree would be verified as a chain.
+footnote -- with flashinfer or flash_attn the tree would be verified as a chain,
+which is why a branched tree now raises instead (`_require_ddtree_tree_mask`).
 
-Before anything is enabled, `_check_ddtree_row_layout` also reports, for the
+Before anything is rewritten, `_check_ddtree_row_layout` also reports, for the
 first branched request, the positions the plan wants against the ones the batch
 has, plus the parent slots. That is the last cheap confirmation that the tree
 shape is right before it starts changing numbers.
@@ -560,34 +576,32 @@ They differ by one, and the cross-check test asserts the relation explicitly
 
 
 
-### Enabling tree verification (env flag, flat trees only)
+### Enabling tree verification (env flag)
 
-`VLLM_DDTREE_VERIFY_TREE=1` turns the mask path on. It is read once at runner
-construction and defaults off, so `method="dflash_ddtree"` stays a no-op unless
+`VLLM_DDTREE_VERIFY_TREE=1` turns the tree path on. It is read once at runner
+construction and defaults off, so `method="dspark_ddtree"` stays a no-op unless
 asked.
 
 `ddtree/attn.py` supplies the parent rows through the existing
 `model_specific_attn_metadata.get_extra_attn_kwargs` protocol rather than widening
 `build_attn_metadata`. `builder_supports_tree_mask` duck-types the builder on its
 `build` signature, so a backend without tree support receives `{}` and is
-unchanged -- which also means enabling the flag with a non-flex backend silently
-verifies a tree as a chain. Do not enable it without `--attention-backend
-FLEX_ATTENTION`.
+unchanged. Because that would verify a branched tree as a chain, the runner now
+**raises** when a branched tree is about to be verified and any target attention
+builder lacks the kwargs (`_require_ddtree_tree_mask`) -- run with
+`--attention-backend FLEX_ATTENTION`, or turn the feature off. A flat tree needs no
+mask, so the check only applies once a branch exists.
 
-Only a **flat** tree is accepted: `_build_ddtree_attn_metadata` raises
-`NotImplementedError` for a branched one, because the tree-aware sampler and KV
-compaction are not wired. That is deliberate -- a branched tree verified as a
-chain would produce wrong tokens with no other symptom.
-
-Why a flat tree is still a real test: its accepted semantics are identical to the
-chain path, and its ancestor-only mask is exactly the causal mask (a chain has one
-child per depth). So enabling the flag with
-`--speculative-config '{"method":"dflash_ddtree","num_speculative_tokens":4,
-"ddtree_budget":4,"ddtree_top_k":1,"ddtree_chain_seed":true}'` must leave the
-output **token for token unchanged** while exercising the metadata bridge, the
-parent-row construction, and the flex mask composition end to end.
-
-
+A flat tree is still exercised on purpose: its accepted semantics are identical to
+the chain path and its ancestor-only mask is exactly the causal mask (a chain has
+one child per depth). With
+`--speculative-config '{"method":"dspark_ddtree","num_speculative_tokens":4,
+"ddtree_budget":4,"ddtree_top_k":1,"ddtree_chain_seed":true}'` the output must stay
+**token for token unchanged**, and the runner compares its own walk against the
+engine's counts every step and warns on a disagreement
+(`_check_ddtree_flat_outcome`). It deliberately does not rewrite the engine's
+result in that mode: rewriting on a disagreement would be the wrong move, and a flat
+tree needs no KV move anyway.
 
 ### One-step outcome (done)
 
@@ -603,65 +617,113 @@ the acceptance would commit a path the target never agreed with.
 Requests that were not verified as a tree report `decided == False`; the caller
 keeps the engine's own counts for them, so a mixed batch needs no special case.
 
-The runner side is deliberately not written yet: it needs the sampler's
-`SamplerOutput` and the KV cache's copy primitive, and both must be exercised
-against a live server. What remains there is gathering the inputs (a row argmax
-vector, the per-row slot vector, `slot_for_position`) and writing the results back.
+### Tree-row wiring (done)
 
-### The runner patch, precisely
+`ddtree/tree_rows.py::plan_verify_step` turns one step's payloads into the batch
+rewrites the runner needs, in batch order:
 
-All five steps land in one region, `model_runner.execute_model`, between the
-sampling call and the postprocess:
+- `payloads[r]` is the payload when the request verifies a tree, else ``None``.
+  A tree is verified only when it **exactly fills** the draft rows the scheduler
+  gave the request (node count == draft rows) and its flat chain is a prefix of the
+  drafts the row carries. Anything else -- a tree wider than the rows, a trimmed
+  batch, drafts replaced since the tree was built -- falls back to chain
+  verification, which is always correct, just less aggressive.
+- `token_overrides` / `position_overrides` are the ``(row, value)`` pairs that put
+  node tokens in their rows and move those rows' RoPE positions to
+  ``anchor_position + depth``. A flat tree produces neither, which is what makes it
+  a no-op.
+- `parent_ids` / `num_tree_tokens` are `plan_parent_rows`' slot-0-is-the-anchor
+  contract for the flex mask (not `parent_metadata.py`'s root-plus-tree contract,
+  which is the recurrent-state one and still has no consumer).
 
-1. **Gather (after `self.sample(...)` returns `sampler_output, num_sampled,
-   num_rejected`)** -- the rows of each decided request are contiguous:
-   `anchor_row = query_start_loc[request]`, and the rows after it carry the tree's
-   nodes in payload order. For a greedy request the per-row argmax is the token
-   sampled at that logits row; `logits_indices` maps rows to logits.
-2. **Call** `build_step_outcome(payloads=..., anchor_rows=..., anchor_positions=
-   plan.positions[anchor_row], row_argmax=..., row_slots=..., slot_for_position=
-   ..., draft_widths=...)`. `slot_for_position(request, position)` resolves a
-   committed position through the request's block table, which the runner already
-   has as `block_tables` plus the block size.
-3. **Counts** -- write `outcome.num_sampled` / `num_rejected` back into the two
-   tensors for the requests with `decided == True`, and leave the others alone.
-   This is what `postprocess_sampled` and `post_update` consume.
-4. **Tokens** -- the tokens to commit for a decided request are
-   `accepted_token_ids + (bonus,)`, replacing the sampler's tokens for that
-   request before `postprocess_sampled` appends them.
-5. **KV copies** -- apply `outcome.kv_copies` per layer with
-   `copy_kv_cache_blocks_inplace` (already imported in `model_runner`). It runs
-   before the next step reads the cache, i.e. in the same postprocess, after
-   sampling.
+Order matters in the runner, and `_prepare_ddtree_verify_step` is called between
+`prepare_attn` and the attention-metadata build for that reason: slot mapping must
+be computed from the **linear** row positions (one row, one KV slot, so siblings do
+not collide), and only then may depth-based RoPE positions replace them.
 
-The risk profile is why this is separated: steps 3-5 mutate every request's
-counts, tokens and cache. A mistake there corrupts output silently, while
-`build_step_outcome` is the part that decides *what* to write and is covered by
-tests. So wire 1-2 first, log `outcome` against the engine's own counts for a flat
-tree (they must agree), and only then enable 3-5.
+### Committing the accepted path (done)
 
+`model_runner._apply_ddtree_step` runs right after `self.sample(...)`, before
+anything reads the sampler's output:
 
+1. The per-row target argmax is captured in `sample()` itself
+   (`_capture_ddtree_row_top1`): logits exist only for `logits_indices` rows, so the
+   argmax is scattered back into row space. The tree walk needs a token for sibling
+   rows the sampler never visits.
+2. `build_step_outcome` is called once per attention KV group, with that group's own
+   slot mapping. A slot number belongs to one cache group, so the groups' decisions
+   must agree; the runner checks rather than assumes that.
+3. `num_sampled` / `num_rejected` are overwritten for the decided requests, then
+   `sampled_token_ids[request, :a+1]` with the accepted tokens plus the bonus. Both
+   happen before `AsyncOutput` is constructed, which is what makes the async D2H
+   copy and `post_update` see the committed path. `num_computed_tokens` then
+   advances by ``query_len - num_rejected == a + 1``, which is exactly the committed
+   token count.
+4. The KV copies are applied per group and per layer.
 
+`slot_for_position` needs no block-table arithmetic: committed position
+``anchor + d`` is row offset ``d`` of the same request, so its slot is already in
+the row slot mapping. That keeps the copy plan correct under any block size without
+duplicating the kernel's slot computation.
 
+The cost of this seam is a host round trip: the per-row argmax and the per-row slot
+mapping have to be copied to the CPU before `build_step_outcome` can run, and that
+sync sits between the forward and the async output copy. That is inherent to a
+Python decision and is why this is opt-in; `accept.accepted_depth` is the
+device-side formulation that would remove it.
 
-### Remaining work, in order
+**Why not `copy_kv_cache_blocks_inplace`.** That primitive copies whole scheduler
+blocks, and a tree path move is not block aligned: an accepted node's KV sits at its
+verifier row slot and belongs at the slot of its committed position, and those two
+slots almost always share a block with committed tokens the copy would also
+overwrite. So `vllm/v1/worker/utils.py::copy_kv_cache_slots_inplace` is the
+token-level sibling of the block-level primitive, indexing the logical
+``[block, head, token-in-block, content]`` view that `create_kv_cache_views`
+produces (layout independent, and the gathered source makes overlapping
+source/destination slots safe).
 
-1. **Payload plumbing** (`vllm/v1/outputs.py` `DraftTokenIds`, `gpu_worker.py`,
-   `vllm/v1/core/sched/scheduler.py`, `vllm/v1/core/sched/output.py`) -- done,
-   see "Payload plumbing" below.
-2. **Scheduler row budget**: schedule ``max(num_speculative_tokens, ddtree_budget)``
-   spec rows for DDTree requests, and hand the runner the tree's node tokens.
-3. **Tree attention** (`vllm/v1/attention/backends/flex_attention.py`) -- backend
-   support done, see "Tree attention" below. Wiring from the runner is still
-   missing.
-4. **Row wiring in `model_runner.py`**: build the plan where
-   `scheduler_output.scheduled_spec_decode_tokens` is read, override `positions`
-   per row, attach parent rows to the attention metadata.
-5. **Tree-aware sampling**: the existing rejection sampler assumes a chain.
-   `verify.py`'s greedy walk (or a stochastic walk) must produce the accepted
-   path, which becomes `DDTreeAcceptance` for compaction.
-6. **Compaction hook**: after sampling, apply `compaction_pairs` before the next
-   step reads the cache.
+Compaction moves a node's KV only when ``src != dst``; for a flat chain they are
+equal, so a flat tree issues no copies at all.
+
+### What the runner refuses (and why)
+
+`_ddtree_verify_blocker` falls back to chain verification, with one log line, when:
+
+- pipeline parallelism (the other ranks would need the same compaction),
+- context parallelism / decode context parallelism (row slots are not per-request
+  contiguous),
+- batch-sharded sampling (logits rows are split across ranks),
+- micro-batching (metadata is built per ubatch),
+- adaptive verification (it re-lays-out drafts on device after the tree was built),
+- recurrent/hybrid layers (`MambaSpec` groups: tree state has no kernel),
+- temperature != 0 (greedy acceptance commits the argmax, not a sample),
+- requested logprobs (a tree commits tokens the sampler did not produce),
+- logits processors or top-k/top-p/min-p (the sampler's argmax would differ from
+  the logits the tree walks),
+- mrope positions,
+- full CUDA graph decode: a full graph replays the `BlockMask` captured with the
+  metadata, so a per-step ancestor mask would not take effect. Piecewise capture
+  runs attention eagerly and is fine.
+
+A packed KV cache layout raises `NotImplementedError` for a branched tree: the
+compaction addresses kernel blocks by ``slot // kernel_block_size``, and a packed
+cache interleaves other layers' pages between them.
+
+Still missing, and deliberately not guessed at:
+
+- **drafter-side context compaction.** After a branched accept, the drafter's own
+  KV for the committed path still sits at the tree row slots, and DFlash/DSpark
+  position their context anchor from `num_rejected` (row arithmetic that assumes a
+  chain), so neither matches a branch. The reference fork copies both the draft KV
+  and the target's hidden states (`_compact_ddtree_drafter_context`). That costs
+  acceptance on later steps, not correctness: the target verifies its own tree, so
+  a stale drafter context can only propose worse drafts.
+- **scheduler row budget.** A tree is verified only when it exactly fills the
+  scheduled draft rows, so `ddtree_budget < num_speculative_tokens` (or a budget
+  larger than the topology can reach) currently means chain verification. Widening
+  that needs the scheduler to allocate ``budget`` rows, which is a scheduler change.
+- non-greedy verification (rejection sampling over a tree).
+
 
 
 ## Validation performed
@@ -675,8 +737,22 @@ tree (they must agree), and only then enable 3-5.
   parent indices, and depths.
 - Every tree shape that a ported assertion depends on was recomputed by running
   the real builder (it is torch-free) and comparing element by element.
-- Not run: the torch-dependent tests, because this environment has no torch
-  install. They are ports of tests that pass in the reference fork.
+- Step planning and commit arithmetic: `tests/v1/spec_decode/test_ddtree_tree_rows.py`
+  now covers `plan_verify_step` (branched rewrite, flat no-op, both fallbacks, mixed
+  batch alignment, a draft-width mismatch) and drives `build_step_outcome` end to end
+  for a flat chain (prefix accepted, identity slots) and for a branch (a node written
+  at a later row commits at an earlier slot). All 25 host-side cases pass here with a
+  stubbed `torch`.
+- Not run: anything that needs a real `torch` or a GPU -- the flex mask composition,
+  the per-layer slot copy, and every number a live server would produce. This
+  environment has neither torch nor a device, so those paths are reviewed, not
+  measured. `copy_kv_cache_slots_inplace` in particular has no test that executes it.
+
+Known first thing to check on a live server: with `VLLM_DDTREE_VERIFY_TREE=1` and a
+flat tree, the runner's warning "DDTree flat tree disagreement" must never appear,
+and output must match the chain run token for token. Only then is a branched run
+evidence of anything.
+
 
 ### Correction: two stale assertions in the reference fork
 

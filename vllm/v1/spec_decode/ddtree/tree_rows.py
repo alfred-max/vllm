@@ -28,7 +28,7 @@ mixed batch needs no special case.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 PREFIX_PARENT_ROW = -1
 # Compact index marking a row that is not a tree node (the anchor, or a chain row).
 NOT_A_TREE_NODE = -1
+# Placeholder token for a caller that plans rows without knowing the anchor's
+# token, e.g. a runner whose anchor token only exists on the device.
+UNKNOWN_ANCHOR_TOKEN = -1
 
 
 @dataclass(frozen=True)
@@ -102,7 +105,7 @@ class DDTreeRowPlan:
 def plan_tree_rows(
     *,
     payloads: Sequence[DDTreeDraftPayload | None],
-    anchor_token_ids: Sequence[int],
+    anchor_token_ids: Sequence[int] | None,
     anchor_positions: Sequence[int],
     chain_token_ids: Sequence[Sequence[int]] | None = None,
 ) -> DDTreeRowPlan:
@@ -112,7 +115,8 @@ def plan_tree_rows(
         payloads: One payload per request, or ``None`` for a request that keeps
             the flat chain.
         anchor_token_ids: The last committed token id per request (row 0's
-            token).
+            token), or ``None`` for a caller that only needs the layout: the
+            anchor's token column then holds `UNKNOWN_ANCHOR_TOKEN`.
         anchor_positions: The anchor token's RoPE position per request.
         chain_token_ids: For requests without a payload, the flat draft chain to
             lay out linearly. Optional; a request without both a payload and a
@@ -127,7 +131,7 @@ def plan_tree_rows(
     """
 
     num_requests = len(payloads)
-    if len(anchor_token_ids) != num_requests:
+    if anchor_token_ids is not None and len(anchor_token_ids) != num_requests:
         raise ValueError("anchor_token_ids must match payloads length")
     if len(anchor_positions) != num_requests:
         raise ValueError("anchor_positions must match payloads length")
@@ -142,13 +146,18 @@ def plan_tree_rows(
     compact_index: list[int] = []
     num_rows_per_request: list[int] = []
 
-    for request, (payload, anchor_token, anchor_position) in enumerate(
-        zip(payloads, anchor_token_ids, anchor_positions, strict=True)
+    for request, (payload, anchor_position) in enumerate(
+        zip(payloads, anchor_positions, strict=True)
     ):
+        anchor_token = (
+            UNKNOWN_ANCHOR_TOKEN
+            if anchor_token_ids is None
+            else int(anchor_token_ids[request])
+        )
         anchor_position = int(anchor_position)
         start_row = len(token_ids)
         request_index.append(request)
-        token_ids.append(int(anchor_token))
+        token_ids.append(anchor_token)
         positions.append(anchor_position)
         parent_rows.append(PREFIX_PARENT_ROW)
         depths.append(0)
@@ -290,3 +299,167 @@ def visibility_pairs(plan: DDTreeRowPlan) -> tuple[tuple[int, int], ...]:
             pairs.append((row, ancestor))
         pairs.append((row, row))
     return tuple(pairs)
+
+
+@dataclass(frozen=True)
+class DDTreeVerifyStep:
+    """One step's tree verification plan, in batch order.
+
+    A request is verified as a tree only when its payload exactly fills the
+    draft rows the scheduler gave it. Every other request keeps its flat chain,
+    so a mixed batch needs no special case downstream.
+
+    Attributes:
+        req_ids: Request ids in batch order.
+        payloads: Verified payload per request, ``None`` for a chain request.
+        anchor_rows: Global row of each request's anchor (last committed token).
+        anchor_positions: That token's position.
+        draft_widths: Draft rows the scheduler gave each request.
+        parent_ids: `[num_reqs, 1 + max_tree_tokens]` parent slots for the tree
+            mask; slot 0 is the anchor, and a request without a tree has 0 tree
+            tokens, so the mask leaves its rows alone.
+        num_tree_tokens: Tree nodes per request, 0 for a chain request.
+        token_overrides: ``(global row, token)`` the batch must carry instead of
+            the flat chain's token.
+        position_overrides: ``(global row, position)`` for rows whose RoPE
+            position is depth based rather than row based.
+        branched: Whether any verified tree branches, i.e. whether an
+            ancestor-only mask is needed at all.
+    """
+
+    req_ids: tuple[str, ...]
+    payloads: tuple[DDTreeDraftPayload | None, ...]
+    anchor_rows: tuple[int, ...]
+    anchor_positions: tuple[int, ...]
+    draft_widths: tuple[int, ...]
+    parent_ids: tuple[tuple[int, ...], ...]
+    num_tree_tokens: tuple[int, ...]
+    token_overrides: tuple[tuple[int, int], ...]
+    position_overrides: tuple[tuple[int, int], ...]
+    branched: bool
+
+    @property
+    def any_verified(self) -> bool:
+        return any(payload is not None for payload in self.payloads)
+
+
+def plan_verify_step(
+    *,
+    req_ids: Sequence[str],
+    payload_by_req_id: Mapping[str, DDTreeDraftPayload],
+    num_scheduled_tokens: Sequence[int],
+    draft_tokens: Sequence[Sequence[int]],
+    anchor_positions: Sequence[int],
+) -> DDTreeVerifyStep:
+    """Plan a batch's tree verification, per request.
+
+    A payload is verified only if it describes exactly the drafts this step
+    scheduled: its node count must equal the request's draft-row count and its
+    flat chain must be a prefix of the drafts the row carries. Anything else (a
+    tree wider than the scheduled rows, a trimmed batch, drafts replaced since
+    the tree was built) falls back to chain verification, which is always
+    correct -- it just accepts a prefix instead of a path.
+
+    Args:
+        req_ids: Request ids in batch order.
+        payload_by_req_id: Trees the drafter built for these drafts.
+        num_scheduled_tokens: Rows the scheduler gave each request. A
+            speculative row set is ``1 + drafts`` (the anchor plus the drafts).
+        draft_tokens: The flat chain each request's draft rows carry. A row
+            shorter than ``num_scheduled_tokens - 1`` is padded: it is not a
+            speculative tail (a prefill chunk), and it can never be verified as a
+            tree because a tree must fill its rows exactly.
+        anchor_positions: Each request's anchor row position.
+
+    Returns:
+        The step plan.
+
+    Raises:
+        ValueError: If the per-request inputs disagree in length, or a request is
+            scheduled no rows at all.
+    """
+
+    num_requests = len(req_ids)
+    for name, values in (
+        ("num_scheduled_tokens", num_scheduled_tokens),
+        ("draft_tokens", draft_tokens),
+        ("anchor_positions", anchor_positions),
+    ):
+        if len(values) != num_requests:
+            raise ValueError(f"{name} must match req_ids length")
+
+    anchor_rows: list[int] = []
+    payloads: list[DDTreeDraftPayload | None] = []
+    widths: list[int] = []
+    anchors: list[int] = []
+    chain_token_ids: list[tuple[int, ...]] = []
+    branched = False
+    row = 0
+    for request, req_id in enumerate(req_ids):
+        rows = int(num_scheduled_tokens[request])
+        if rows < 1:
+            raise ValueError(
+                f"request {req_id} has {rows} scheduled row(s); a speculative "
+                "request needs at least its anchor row"
+            )
+        width = rows - 1
+        drafts = tuple(int(token) for token in draft_tokens[request][:width])
+        if len(drafts) < width:
+            # A row that is not a speculative tail, e.g. a prefill chunk. Its
+            # extra rows carry no draft, and since it is never verified as a tree
+            # their placeholders are never written anywhere.
+            drafts += (-1,) * (width - len(drafts))
+        payload = payload_by_req_id.get(req_id)
+        if payload is not None and (
+            payload.num_tree_nodes != width
+            or len(payload.flat_draft_token_ids) > width
+            or drafts[: len(payload.flat_draft_token_ids)]
+            != payload.flat_draft_token_ids
+        ):
+            payload = None
+        if payload is not None:
+            branched = branched or not payload.is_flat_chain()
+        anchor_rows.append(row)
+        payloads.append(payload)
+        widths.append(width)
+        anchors.append(int(anchor_positions[request]))
+        chain_token_ids.append(drafts)
+        row += rows
+
+    plan = plan_tree_rows(
+        payloads=payloads,
+        anchor_token_ids=None,
+        anchor_positions=anchors,
+        chain_token_ids=chain_token_ids,
+    )
+    parent_rows, counts = plan_parent_rows(plan)
+
+    token_overrides: list[tuple[int, int]] = []
+    position_overrides: list[tuple[int, int]] = []
+    for request, payload in enumerate(payloads):
+        if payload is None or payload.is_flat_chain():
+            # A flat tree's rows already carry its tokens at its positions, so
+            # the batch needs no rewrite at all.
+            continue
+        anchor_row = anchor_rows[request]
+        anchor_position = anchors[request]
+        for tree_row in plan.request_rows(request):
+            if plan.compact_index[tree_row] == NOT_A_TREE_NODE:
+                continue
+            token_overrides.append((tree_row, plan.token_ids[tree_row]))
+            linear_position = anchor_position + tree_row - anchor_row
+            if plan.positions[tree_row] != linear_position:
+                position_overrides.append((tree_row, plan.positions[tree_row]))
+
+    return DDTreeVerifyStep(
+        req_ids=tuple(req_ids),
+        payloads=tuple(payloads),
+        anchor_rows=tuple(anchor_rows),
+        anchor_positions=tuple(anchors),
+        draft_widths=tuple(widths),
+        parent_ids=parent_rows,
+        num_tree_tokens=counts,
+        token_overrides=tuple(token_overrides),
+        position_overrides=tuple(position_overrides),
+        branched=branched,
+    )
