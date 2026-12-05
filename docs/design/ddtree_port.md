@@ -691,7 +691,21 @@ anything reads the sampler's output:
    copy and `post_update` see the committed path. `num_computed_tokens` then
    advances by ``query_len - num_rejected == a + 1``, which is exactly the committed
    token count.
-4. The KV copies are applied per group and per layer.
+4. The KV copies are applied per group and per **target** layer.
+
+Two layer sets are kept apart, the same way `initialize_kv_cache` splits
+`target_attn_layer_names`:
+
+* **target layers** take the tree mask, are the ones the argmax is read from, and
+  are the ones the accepted path is committed into. Those are the only layers whose
+  logits decide tokens.
+* **drafter layers** (the speculator's own attention) keep their causal mask and
+  their own backend, and their KV is not compacted. Their mask only shapes the next
+  proposal, never a committed token, so requiring tree support there would reject
+  every deployment that uses a non-flex backend for the drafter -- which is the
+  normal case, since `--attention-backend` selects the target's backend. The cost
+  is that after a branched accept the drafter's KV still sits at the tree row slots
+  (see the missing drafter-context compaction below): acceptance, not correctness.
 
 `slot_for_position` needs no block-table arithmetic: committed position
 ``anchor + d`` is row offset ``d`` of the same request, so its slot is already in

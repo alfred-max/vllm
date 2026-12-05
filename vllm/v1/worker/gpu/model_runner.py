@@ -2887,6 +2887,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             # Recurrent state has to follow the tree too, and no kernel does.
             return "recurrent (hybrid) layers"
+        if not self._ddtree_attention_groups():
+            # Nothing to read a per-row argmax from, nor a cache to commit into.
+            return "no target attention layers"
         idx_mapping_np = input_batch.idx_mapping_np
         sampling_states = self.sampler.sampling_states
         if bool(np.any(sampling_states.temperature.np[idx_mapping_np] != 0.0)):
@@ -2909,12 +2912,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_skip_reported = True
         logger.info("DDTree tree verification inactive: %s.", reason)
 
-    def _require_ddtree_tree_mask(self) -> None:
-        """Fail unless every attention backend can express the tree mask.
+    def _ddtree_target_attention_layers(self, layer_names: list[str]) -> list[str]:
+        """The subset of a KV group's attention layers the tree mask must cover.
 
-        A backend without tree support would verify the tree as a chain, which
-        hands a query a sibling branch's KV. That has no symptom besides wrong
-        tokens, so it raises instead of degrading.
+        A drafter's own attention layers only shape its next proposal, never the
+        tokens the target verifies, so they may keep their causal mask and their
+        own backend. That is the same split `initialize_kv_cache` makes for
+        `target_attn_layer_names`.
+        """
+
+        draft_layers = getattr(self.speculator, "draft_attn_layer_names", None)
+        if not draft_layers:
+            return list(layer_names)
+        return [name for name in layer_names if name not in draft_layers]
+
+    def _require_ddtree_tree_mask(self) -> None:
+        """Fail unless every target attention backend can express the tree mask.
+
+        A target backend without tree support would verify the tree as a chain,
+        which hands a query a sibling branch's KV. That has no symptom besides
+        wrong tokens, so it raises instead of degrading.
         """
 
         if self._ddtree_mask_support_checked:
@@ -2923,6 +2940,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         unsupported: set[str] = set()
         packed: set[str] = set()
+        target_layers: list[str] = []
         for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
             if not any(
                 isinstance(spec, AttentionSpec) for spec in group.distinct_specs
@@ -2931,17 +2949,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for attn_group in self.attn_groups[group_id]:
                 if not isinstance(attn_group.kv_cache_spec, AttentionSpec):
                     continue
+                group_target_layers = self._ddtree_target_attention_layers(
+                    attn_group.layer_names
+                )
+                if not group_target_layers:
+                    continue
+                target_layers.extend(group_target_layers)
                 if not builder_supports_tree_mask(attn_group.get_metadata_builder(0)):
-                    unsupported.update(attn_group.layer_names)
+                    unsupported.update(group_target_layers)
                 if attn_group.kernel_block_stride:
-                    packed.update(attn_group.layer_names)
+                    packed.update(group_target_layers)
 
         if unsupported:
             raise RuntimeError(
                 "DDTree branched tree verification needs an attention backend "
                 "whose metadata builder accepts ddtree_parent_ids/"
-                "ddtree_num_tree_tokens_cpu (flex attention does); these layers "
-                f"do not: {sorted(unsupported)}. Run with "
+                "ddtree_num_tree_tokens_cpu (flex attention does); these target "
+                f"layers do not: {sorted(unsupported)}. Run with "
                 "--attention-backend FLEX_ATTENTION or set "
                 "ddtree_disable_tree_verify=true."
             )
@@ -2951,6 +2975,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             raise NotImplementedError(
                 "DDTree branched tree verification does not support a packed KV "
                 f"cache layout: {sorted(packed)}."
+            )
+        draft_layers = getattr(self.speculator, "draft_attn_layer_names", None)
+        if draft_layers:
+            logger.info(
+                "DDTree: %d target attention layer(s) take the tree mask; the "
+                "drafter's %d attention layer(s) keep their causal mask and "
+                "their KV is not compacted, so proposals after a branched "
+                "accept come from a stale drafter context. That costs "
+                "acceptance, not correctness.",
+                len(target_layers),
+                len(draft_layers),
             )
         self._ddtree_mask_support_checked = True
 
@@ -3005,15 +3040,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     def _ddtree_attention_groups(self) -> list[tuple[int, list[str]]]:
-        """KV cache groups holding attention layers, with those layer names."""
+        """KV cache groups holding target attention layers, with those names.
+
+        The drafter's own layers are excluded on purpose: their slot space is the
+        drafter's business, their attention keeps the causal mask, and copying
+        their KV along the accepted path is the (unported) drafter-context
+        compaction. This group list is what the accepted path is committed to.
+        """
 
         groups: list[tuple[int, list[str]]] = []
         for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            layers = [
-                name
-                for name, spec in group.kv_cache_specs.items()
-                if isinstance(spec, AttentionSpec)
-            ]
+            layers = self._ddtree_target_attention_layers(
+                [
+                    name
+                    for name, spec in group.kv_cache_specs.items()
+                    if isinstance(spec, AttentionSpec)
+                ]
+            )
             if layers:
                 groups.append((group_id, layers))
         return groups
@@ -3091,6 +3134,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             decisions.append(outcome)
             copies[group_id] = outcome.kv_copies
 
+        if not decisions:
+            return
         outcome = decisions[0]
         for other in decisions[1:]:
             if (
