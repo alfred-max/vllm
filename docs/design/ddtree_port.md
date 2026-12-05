@@ -680,8 +680,14 @@ acceptance-friendly.
 
 It also runs a **plain-greedy reference** (no speculative config) by default:
 `dspark` is not a trustworthy reference if the question is "is the tree wrong",
-because it runs its own verifier. And `--diag` adds two branched variants that are
-wrong by construction, to localize a parity bug in one run:
+because it runs its own verifier. All groups run with `VLLM_BATCH_INVARIANT=1`,
+which is what makes token-for-token comparison meaningful at all: the groups have
+different batch shapes (one query row per request versus one plus the drafts), so
+without it a near-tie legitimately flips between shapes. The first run of this
+harness without it "passed" flat parity and "failed" branched parity purely on
+such flips -- `dspark` itself differed from plain greedy at a near-tie
+(`reverse` vs `strip`). And `--diag` adds two branched variants that are wrong by
+construction, to localize a parity bug in one run:
 
 * `Cm` sets `VLLM_DDTREE_DIAG_CAUSAL`: tree rows and the accepted-path commit
   still happen, but the mask stays causal. If `Cm` matches `C`, the ancestor mask

@@ -229,6 +229,7 @@ def test_diag_variants_carry_their_switch() -> None:
     # The normal branched run carries no diagnostic switch; each variant carries
     # exactly its own.
     assert set(_env_prefix(by_name["C"], None)) == {
+        "VLLM_BATCH_INVARIANT",
         "VLLM_DDTREE_VERIFY_TREE",
         "VLLM_DDTREE_TRACE",
     }
@@ -240,13 +241,32 @@ def test_diag_variants_carry_their_switch() -> None:
 def test_env_prefix_carries_the_gpu_and_the_ddtree_flags() -> None:
     baseline, flat, _branched = build_groups(include_baseline=False)
 
-    assert _env_prefix(baseline, None) == {}
-    assert _env_prefix(baseline, "1") == {"CUDA_VISIBLE_DEVICES": "1"}
-    assert _env_prefix(flat, "2,3") == {
+    assert _env_prefix(baseline, None, batch_invariant=False) == {}
+    assert _env_prefix(baseline, "1", batch_invariant=False) == {
+        "CUDA_VISIBLE_DEVICES": "1"
+    }
+    assert _env_prefix(flat, "2,3", batch_invariant=False) == {
         "CUDA_VISIBLE_DEVICES": "2,3",
         "VLLM_DDTREE_VERIFY_TREE": "1",
         "VLLM_DDTREE_TRACE": "1",
     }
+
+
+def test_batch_invariance_is_on_by_default() -> None:
+    """Cross-shape token parity is only meaningful with it.
+
+    Plain greedy runs one query row per request and a speculative step runs one
+    plus the drafts; without batch invariance a near-tie can flip between the two
+    shapes and the harness reports a parity failure that is not a bug.
+    """
+
+    baseline, flat, _branched = build_groups(include_baseline=False)
+
+    assert _env_prefix(baseline, None)["VLLM_BATCH_INVARIANT"] == "1"
+    assert _env_prefix(flat, None)["VLLM_BATCH_INVARIANT"] == "1"
+    assert "VLLM_BATCH_INVARIANT" not in _env_prefix(
+        flat, None, batch_invariant=False
+    )
 
 
 class _Ok(BaseHTTPRequestHandler):

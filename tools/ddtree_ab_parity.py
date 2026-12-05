@@ -556,12 +556,23 @@ def _complete(
     return choice["text"], str(choice.get("finish_reason"))
 
 
-def _env_prefix(group: Group, gpus: str | None) -> dict[str, str]:
-    """Environment for one run, and what the printed command line shows."""
+def _env_prefix(
+    group: Group, gpus: str | None, batch_invariant: bool = True
+) -> dict[str, str]:
+    """Environment for one run, and what the printed command line shows.
+
+    `VLLM_BATCH_INVARIANT` is on by default: the groups run different batch
+    shapes (plain greedy has one query row per request, a speculative step has
+    one plus the drafts), and without it a near-tie can legitimately flip between
+    shapes. That makes token-for-token equality untestable -- an earlier run
+    "passed" flat parity and "failed" branched parity purely on such flips.
+    """
 
     prefix: dict[str, str] = {}
     if gpus:
         prefix["CUDA_VISIBLE_DEVICES"] = gpus
+    if batch_invariant:
+        prefix["VLLM_BATCH_INVARIANT"] = "1"
     if group.method == "dspark_ddtree":
         prefix["VLLM_DDTREE_VERIFY_TREE"] = "1"
         prefix["VLLM_DDTREE_TRACE"] = "1"
@@ -594,7 +605,7 @@ def _run_group(
         env.pop(name, None)
     if args.gpu:
         env["CUDA_VISIBLE_DEVICES"] = args.gpu
-    env_prefix = _env_prefix(group, args.gpu)
+    env_prefix = _env_prefix(group, args.gpu, batch_invariant=args.batch_invariant)
     env.update(env_prefix)
 
     log_path = log_dir / f"server_{group.name}.log"
@@ -853,6 +864,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Skip the plain-greedy reference group (no speculative config).",
     )
     parser.add_argument(
+        "--no-batch-invariant",
+        dest="batch_invariant",
+        action="store_false",
+        help="Do not set VLLM_BATCH_INVARIANT=1. Leaving it off makes near-ties "
+        "flip between batch shapes, so token parity stops being meaningful.",
+    )
+    parser.add_argument(
         "--diag",
         action="store_true",
         help="Also run the two diagnostic branched variants (causal mask, and "
@@ -958,7 +976,10 @@ def main(argv: list[str] | None = None) -> int:
                 group, args.draft, args.num_speculative_tokens, args.budget
             )
             print(
-                _shell(_server_command(args, spec, 8000), _env_prefix(group, args.gpu))
+                _shell(
+                    _server_command(args, spec, 8000),
+                    _env_prefix(group, args.gpu, args.batch_invariant),
+                )
             )
             print()
         return 0
@@ -998,11 +1019,19 @@ def main(argv: list[str] | None = None) -> int:
         for result in results[1:]
         if result.group.diag is None
     }
-    diag_parity = {
-        result.group.name: _compare(baseline, result, prompts)
-        for result in results[1:]
-        if result.group.diag is not None
-    }
+    by_name = {result.group.name: result for result in results}
+    normal_branched = by_name.get("C")
+    diag_parity: dict[str, tuple[str, list[str]]] = {}
+    for result in results:
+        if result.group.diag is None:
+            continue
+        # What matters for localizing is the variant against the *normal*
+        # branched run, not against the no-spec baseline.
+        reference = normal_branched if normal_branched is not None else baseline
+        diag_parity[result.group.name] = (
+            reference.group.name,
+            _compare(reference, result, prompts),
+        )
 
     print("\n=== summary")
     for result in results:
@@ -1024,10 +1053,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n=== {name} vs {baseline.group.name}: {len(problems)} problem(s)")
         for problem in problems:
             print(f"  - {problem}")
-    for name, problems in diag_parity.items():
+    for name, (reference_name, problems) in diag_parity.items():
         verdict = "differs from" if problems else "matches"
         print(
-            f"\n=== {name} (diagnostic) {verdict} {baseline.group.name}: "
+            f"\n=== {name} (diagnostic) {verdict} {reference_name}: "
             f"{len(problems)} problem(s)"
         )
         for problem in problems:
