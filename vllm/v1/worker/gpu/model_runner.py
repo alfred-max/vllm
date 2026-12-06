@@ -3270,7 +3270,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if not decided or not step.branched:
             return
-        if not self._ddtree_layout_reported:
+        if not self._ddtree_layout_reported and not step.req_ids[
+            decided[0]
+        ].startswith("_"):
             self._ddtree_layout_reported = True
             self._report_ddtree_layout(step, decided[0], row_argmax)
         if self._ddtree_trace_tokens >= _DDTREE_TRACE_TOKEN_LIMIT:
@@ -3282,6 +3284,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             tokens.append(outcome.bonus_token_ids[index])
         payload = step.payloads[index]
         shape = ""
+        top1 = ""
         if payload is not None:
             shape = ",".join(
                 f"{parent}/{depth}"
@@ -3289,13 +3292,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     payload.parent_indices, payload.node_depths
                 )
             )
+            first = step.anchor_rows[index]
+            last = first + len(payload.node_depths) + 1
+            top1 = ",".join(
+                str(row_argmax[row]) for row in range(first, min(last, len(row_argmax)))
+            )
         logger.info(
-            "DDTree committed: step=%d req=%s accepted=%d committed=%s tree=%s",
+            "DDTree committed: step=%d req=%s accepted=%d committed=%s tree=%s "
+            "top1=%s",
             self._ddtree_trace_steps,
             step.req_ids[index],
             len(outcome.accepted_token_ids[index]),
             ",".join(str(token) for token in tokens),
             shape or "-",
+            top1 or "-",
         )
 
     def _report_ddtree_layout(
