@@ -350,6 +350,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_trace = envs.VLLM_DDTREE_TRACE
         self._ddtree_trace_steps = 0
         self._ddtree_trace_tokens = 0
+        self._ddtree_layout_reported = False
+        self._ddtree_row_slots: list[int] | None = None
         # Diagnostics that are wrong by construction; see `envs.py`.
         self._ddtree_diag_causal = envs.VLLM_DDTREE_DIAG_CAUSAL
         self._ddtree_diag_no_compact = envs.VLLM_DDTREE_DIAG_NO_COMPACT
@@ -3170,6 +3172,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         decided = [index for index, flag in enumerate(outcome.decided) if flag]
         if self._ddtree_trace:
+            self._ddtree_row_slots = row_slots
             self._trace_ddtree_step(step, outcome, copies, decided)
         if not step.branched:
             self._check_ddtree_flat_outcome(
@@ -3262,6 +3265,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if not decided or not step.branched:
             return
+        if not self._ddtree_layout_reported:
+            self._ddtree_layout_reported = True
+            self._report_ddtree_layout(step, decided[0])
         if self._ddtree_trace_tokens >= _DDTREE_TRACE_TOKEN_LIMIT:
             return
         self._ddtree_trace_tokens += 1
@@ -3286,6 +3292,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ",".join(str(token) for token in tokens),
             shape or "-",
         )
+
+    def _report_ddtree_layout(self, step: "DDTreeVerifyStep", index: int) -> None:
+        """Log one branched step's rows: token, position, slot and mask bits.
+
+        The visibility table is built on the host and then baked into a compiled
+        kernel, so this line is the only place the two can be compared: it is what
+        the kernel was told, and the walk's outcome is what it did with it.
+        """
+
+        payload = step.payloads[index]
+        if payload is None:
+            return
+        bits = step.visible_bits[index]
+        anchor_row = step.anchor_rows[index]
+        slots = self._ddtree_row_slots or []
+        depths = [0, *payload.node_depths]
+        tokens: list[object] = ["anchor", *payload.tree_token_ids]
+        logger.info(
+            "DDTree layout: req=%s anchor_pos=%d rows=%d",
+            step.req_ids[index],
+            step.anchor_positions[index],
+            len(depths),
+        )
+        for offset, depth in enumerate(depths):
+            row = anchor_row + offset
+            slot = slots[row] if row < len(slots) else -1
+            logger.info(
+                "DDTree layout:   row=%d tok=%s pos=%d slot=%d bits=0b%s",
+                offset,
+                tokens[offset],
+                step.anchor_positions[index] + depth,
+                slot,
+                format(bits[offset], "b").zfill(len(depths)),
+            )
 
     def _check_ddtree_flat_outcome(
         self,

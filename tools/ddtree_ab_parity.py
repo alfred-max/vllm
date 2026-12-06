@@ -999,6 +999,13 @@ def _run_attached(args: argparse.Namespace, prompts: list[str]) -> int:
 
     base_url = args.attach.rstrip("/")
     print(f"\n=== {args.label}: attached to {base_url}")
+    print(
+        "  reminder: this server must have been started with "
+        "VLLM_BATCH_INVARIANT=1. Without it a near-tie flips with the batch "
+        "shape, and comparing against another run proves nothing.\n"
+        "            check: pid=$(pgrep -f 'cli.main serve' | head -1); "
+        "tr '\\0' '\\n' < /proc/$pid/environ | grep VLLM_BATCH_INVARIANT"
+    )
     before = _fetch_spec_metrics(base_url)
     if before is None:
         print("  warning: no spec-decode counters in /metrics; acceptance is unknown")
