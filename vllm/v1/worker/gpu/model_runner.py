@@ -84,7 +84,12 @@ from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    MambaSpec,
+)
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -355,6 +360,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_trace_tokens = 0
         self._ddtree_layout_reports = 0
         self._ddtree_applied_reported = False
+        self._ddtree_copy_checked = False
         self._ddtree_row_slots: list[int] | None = None
         # Diagnostics that are wrong by construction; see `envs.py`.
         self._ddtree_diag_causal = envs.VLLM_DDTREE_DIAG_CAUSAL
@@ -3242,6 +3248,78 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 caches,
                 pairs,
                 kernel_block_size=kernel_block_size,
+            )
+            if self._ddtree_trace and not self._ddtree_copy_checked:
+                moved = [
+                    pair for pair in pairs if pair[0] != pair[1] and pair[0] >= 0
+                ]
+                if moved:
+                    self._ddtree_copy_checked = True
+                    self._report_ddtree_copy(
+                        group_id, group, moved[0], kernel_block_size
+                    )
+
+    def _report_ddtree_copy(
+        self,
+        group_id: int,
+        group: KVCacheGroup,
+        moved: tuple[int, int],
+        kernel_block_size: int,
+    ) -> None:
+        """Check one committed KV move against every layer of its group, once.
+
+        A branched accept computes a node's K/V in its verifier row and copies it
+        to the slot of the position it commits. A layer that is missing from the
+        copy -- absent from `kv_caches_by_layer`, or a view the copy does not
+        cover -- leaves that position holding the rejected row's K/V, which no
+        other check can see: the slot numbers, positions and tokens all still
+        look right.
+        """
+
+        source, destination = moved
+        by_name = getattr(self, "kv_caches_by_layer", {})
+        present = [name for name in group.layer_names if name in by_name]
+        logger.info(
+            "DDTree copy check: group=%d group_layers=%d caches=%d source=%d "
+            "destination=%d kernel_block=%d",
+            group_id,
+            len(group.layer_names),
+            len(present),
+            source,
+            destination,
+            kernel_block_size,
+        )
+        source_block, source_offset = divmod(source, kernel_block_size)
+        destination_block, destination_offset = divmod(destination, kernel_block_size)
+        mismatched: list[str] = []
+        for name in present:
+            cache = by_name[name]
+            if cache.shape[2] != kernel_block_size:
+                mismatched.append(
+                    f"{name}: per-token axis is {cache.shape[2]}, not "
+                    f"{kernel_block_size}"
+                )
+                continue
+            written = cache[destination_block, :, destination_offset]
+            expected = cache[source_block, :, source_offset]
+            if not bool(torch.equal(written, expected)):
+                worst = (written.float() - expected.float()).abs().max().item()
+                mismatched.append(f"{name}: max|diff|={worst:.4g}")
+        if mismatched:
+            logger.warning(
+                "DDTree copy check: %d of %d layer(s) do not hold the moved KV "
+                "(source %d -> destination %d): %s",
+                len(mismatched),
+                len(present),
+                source,
+                destination,
+                "; ".join(mismatched[:4]),
+            )
+        else:
+            logger.info(
+                "DDTree copy check: all %d layer(s) hold the moved KV at the "
+                "destination slot",
+                len(present),
             )
 
     def _trace_ddtree_step(
