@@ -51,6 +51,10 @@ class DDTreeStepOutcome:
     decided: tuple[bool, ...]
     # Accepted draft tokens, path order.
     accepted_token_ids: tuple[tuple[int, ...], ...]
+    # Accepted payload node indices, path order. The drafter needs these: after a
+    # branched accept the committed rows are not a prefix, and the drafter reads
+    # its context as one.
+    accepted_node_indices: tuple[tuple[int, ...], ...]
     # The token the target proposed past the accepted path.
     bonus_token_ids: tuple[int, ...]
     # Draft tokens kept, including the bonus.
@@ -107,6 +111,7 @@ def build_step_outcome(
 
     decided: list[bool] = []
     accepted_tokens: list[tuple[int, ...]] = []
+    accepted_nodes: list[tuple[int, ...]] = []
     bonuses: list[int] = []
     sampled: list[int] = []
     rejected: list[int] = []
@@ -120,6 +125,7 @@ def build_step_outcome(
             # Not a tree, so this module decides nothing about it.
             decided.append(False)
             accepted_tokens.append(())
+            accepted_nodes.append(())
             bonuses.append(-1)
             sampled.append(0)
             rejected.append(width)
@@ -151,6 +157,7 @@ def build_step_outcome(
 
         decided.append(True)
         accepted_tokens.append(result.accepted_token_ids)
+        accepted_nodes.append(result.accepted_node_indices)
         bonuses.append(result.bonus_token_id)
         sampled.append(len(result.accepted_token_ids) + 1)
         rejected.append(max(width - len(result.accepted_token_ids), 0))
@@ -158,6 +165,7 @@ def build_step_outcome(
     return DDTreeStepOutcome(
         decided=tuple(decided),
         accepted_token_ids=tuple(accepted_tokens),
+        accepted_node_indices=tuple(accepted_nodes),
         bonus_token_ids=tuple(bonuses),
         num_sampled=tuple(sampled),
         num_rejected=tuple(rejected),

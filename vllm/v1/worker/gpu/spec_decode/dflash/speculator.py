@@ -419,6 +419,26 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Context rows a captured draft step stores: one full verify per request.
         return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
 
+    def _take_ddtree_path_permutation(self):
+        """Rows to reorder so this step's committed path reads as a prefix.
+
+        The runner sets this when a DDTree step accepted a *branched* path; the
+        committed nodes are then not the request's first rows, while the context
+        logic below treats them as one. Permuting the row axis of `positions` and
+        `hidden_states` is all it takes -- no kernel change and no extra forward.
+        """
+
+        permutation = getattr(self, "ddtree_path_permutation", None)
+        self.ddtree_path_permutation = None
+        return permutation
+
+    @staticmethod
+    def _permute_rows(tensor: torch.Tensor, permutation) -> None:
+        source, destination = permutation
+        # One gather, then one scatter: source and destination overlap, and
+        # `clone` keeps the gather from being corrupted by the scatter.
+        tensor[destination] = tensor[source].clone()
+
     def _precompute_context_kv(
         self, start: int, end: int, dummy_run: bool = False
     ) -> None:
@@ -557,6 +577,15 @@ class DFlashSpeculator(DraftModelSpeculator):
                 input_batch.idx_mapping, num_reqs_padded=num_reqs
             )
 
+        # A branched DDTree accept commits scattered rows, but everything below
+        # reads the request's rows as if the committed ones were its first. Put the
+        # accepted path first, in path order, so the prefix the context logic sees
+        # *is* the committed path. Nothing to do for a chain accept, and the runner
+        # never verifies a branched tree under a FULL graph.
+        path_permutation = self._take_ddtree_path_permutation()
+        if path_permutation is not None:
+            self._permute_rows(input_batch.positions, path_permutation)
+
         # The query slot mapping is written into the shared BlockTables slot_mappings.
         # That buffer's address is what the captured CUDA graph reads from at replay.
         assert self.draft_kv_cache_group_id >= 0
@@ -606,6 +635,8 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
+            if path_permutation is not None:
+                self._permute_rows(self.hidden_states, path_permutation)
             self._precompute_context_kv(0, num_target_tokens, dummy_run)
             return self.draft_tokens[:num_reqs]
 
@@ -649,6 +680,10 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
+            if path_permutation is not None:
+                # Pair each committed position with the hidden state of the row
+                # that was actually accepted for it.
+                self._permute_rows(self.hidden_states, path_permutation)
             self.prepare_context_anchor(
                 num_reqs, input_batch.query_start_loc, num_rejected
             )

@@ -513,17 +513,25 @@ only shape the topology can fill anyway.
 
 So this port takes the other fork of the same decision space:
 
-- A tree is verified only when its node count **equals** the request's scheduled
-  draft rows (`plan_verify_step`). Then the batch already has exactly the rows the
-  tree needs and the scheduler never has to know about trees.
+- A tree is verified when its node count **fits** the request's scheduled draft
+  rows (`plan_verify_step`): `nodes <= rows`. Equality was required at first, which
+  meant `ddtree_budget < num_speculative_tokens` silently fell back to chain
+  verification even though the rows were there. The rows a tree does not use keep
+  their chain layout, are never part of an accepted path (the walk only follows
+  payload parents), and the mask leaves them causal because their slot is past
+  `ddtree_num_tree_tokens`.
 - Those rows are rewritten in place: node tokens into `input_ids`, and depth-based
   RoPE positions into `positions` *after* slot mapping was computed from the linear
   ones. The scheduler's own token list stays the flat chain; the drafter's payload
   is still the source of truth for what is verified, and the row/prefix check is
   what proves the tree belongs to these drafts.
 
-A wider budget therefore needs the scheduler change (still missing), and anything
-narrower falls back to chain verification. Both are safe; neither is silent.
+A wider tree than the scheduled rows still needs the scheduler change (still
+missing): it has to allocate ``budget`` rows per request instead of
+``num_speculative_tokens``, and the sampler's `num_logits` bookkeeping is keyed to
+the draft width, so that is not just a padding change. Anything narrower now
+verifies instead of falling back; wider still falls back, safely and with one log
+line.
 
 ### Row-layout check (done)
 
@@ -817,10 +825,9 @@ KV``. So the drafter's K/V *is* moved, contrary to the intent recorded above. Th
 is a partial compaction and not a correct one: those rows were computed under the
 drafter's causal mask, so their K/V is not what the committed path would have
 produced. Either way the drafter's context is wrong after a branched accept until
-the reference fork's `_compact_ddtree_drafter_context` (recompute the draft K/V and
-the target hidden states along the committed path) is ported; the cost stays in
-acceptance, not correctness. Whether to restrict the copies to the target layers is
-open -- it changes acceptance, so it needs a measurement, not a guess.
+the drafter's own rows are path-correct (see the drafter-side note below); the cost
+stays in acceptance, not correctness. Whether to restrict the copies to the target
+layers is open -- it changes acceptance, so it needs a measurement, not a guess.
 
 The cost of this seam is a host round trip: the per-row argmax and the per-row slot
 mapping have to be copied to the CPU before `build_step_outcome` can run, and that
@@ -867,15 +874,48 @@ cache interleaves other layers' pages between them.
 
 Still missing, and deliberately not guessed at:
 
-- **drafter-side context compaction.** After a branched accept the drafter's
-  context is not the committed path: its K/V was computed under its causal mask,
-  and DFlash/DSpark position their context anchor from `num_rejected` (row
-  arithmetic that assumes a chain). The reference fork recomputes both the draft
-  K/V and the target's hidden states along the committed path
-  (`_compact_ddtree_drafter_context`). Measured cost so far: a branched run
-  accepts *less* than the chain run at depth (per-position 22/13 vs 29/20), which
-  is consistent with worse proposals. Not correctness: the target verifies its own
-  tree, so a stale drafter context can only propose worse drafts.
+- **the drafter's context is selected by prefix, not by path** (fixed; see
+  "Drafter context follows the committed path"). The drafter is a block drafter,
+  not a second verifier: `prepare_dflash_inputs` fills its query rows with
+  ``[bonus, MASK, ...]`` at ``last_valid_pos + 1 + query_off``, and its only context
+  is the position-indexed context K/V built from the *target's* rows
+  (`precompute_and_store_context_kv`). Siblings never enter its attention, so tree
+  mask support is irrelevant there and nothing needs re-running. What did not
+  survive a branch was the *selection*: the kernel derived its context from
+  ``num_valid_ctx = ctx_end - num_rejected`` and ``last_valid_pos =
+  target_positions[valid_ctx_end - 1]``, i.e. it assumed the accepted nodes were the
+  first rows (a prefix). A branch accept commits e.g. rows 2 and 4, so the drafter
+  kept the *rejected* spine rows as context and started its block from the spine
+  tail's position. Measured cost while it was unfixed: a branched run accepted
+  *less* than the chain run at depth (per-position 22/13 vs 29/20). Never
+  correctness: the target verifies its own tree, so a wrong drafter context can
+  only propose worse drafts.
+
+### Drafter context follows the committed path
+
+The fix is a row permutation, not a kernel change. `drafter_context.path_permutation`
+turns the accepted path into ``(source, destination)`` row lists (padded to
+``1 + max tree nodes`` so the shape is static), the runner stashes the two index
+tensors on the speculator for the step, and `propose` applies them to
+``input_batch.positions`` before `prepare_dflash_inputs` builds the context slots
+and to ``self.hidden_states`` before `precompute_and_store_context_kv` writes them.
+After that the first ``1 + accepted`` rows *are* the committed path, so the
+existing prefix logic is correct by construction: the context K/V lands at the
+committed positions from the accepted rows' features, and
+``last_valid_pos`` is the accepted path's tail. A chain accept gives the identity
+permutation, which is why `0/A/B` are unaffected by design rather than by luck.
+
+Three properties worth keeping in mind for later work:
+
+* the bonus row is never part of the context: the permutation only covers
+  ``anchor + accepted``, and the bonus is the first *query* row;
+* no device-to-host read is added -- the index tensors are built from data the
+  runner already has, and the permutation is two gathers;
+* a FULL CUDA graph would replay the in-graph context store, so the permutation
+  only covers the eager path. That is consistent with tree verification itself
+  being skipped under FULL graphs (`_ddtree_report_skip`), and it is another reason
+  the feature needs `--enforce-eager` today.
+
 - **scheduler row budget.** A tree is verified only when it exactly fills the
   scheduled draft rows, so `ddtree_budget < num_speculative_tokens` (or a budget
   larger than the topology can reach) currently means chain verification. Widening

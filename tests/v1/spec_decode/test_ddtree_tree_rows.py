@@ -14,6 +14,7 @@ from vllm.v1.spec_decode.ddtree.compact import (
     num_accepted_tokens,
     validate_accepted_path,
 )
+from vllm.v1.spec_decode.ddtree.drafter_context import path_permutation
 from vllm.v1.spec_decode.ddtree.payload import DDTreeDraftPayload
 from vllm.v1.spec_decode.ddtree.runtime import build_step_outcome
 from vllm.v1.spec_decode.ddtree.tree_rows import (
@@ -492,6 +493,38 @@ def test_position_deltas_do_not_depend_on_the_anchor_position() -> None:
     assert early.token_overrides == late.token_overrides
 
 
+def test_a_tree_narrower_than_the_scheduled_rows_is_still_verified() -> None:
+    """`ddtree_budget` may be smaller than the draft width.
+
+    The tree used every scheduled row before, so a narrower budget silently fell
+    back to chain verification. The rows a tree does not use keep their chain
+    layout, are never part of an accepted path, and the mask leaves them causal.
+    """
+
+    # Three nodes in four draft rows: the fourth row is not part of the tree.
+    step = _verify_step(
+        ["r0"], {"r0": _branched_payload()}, [5], [[11, 12, 21, 31]], [100]
+    )
+
+    assert step.any_verified
+    assert step.branched
+    assert step.draft_widths == (4,)
+    assert step.num_tree_tokens == (3,)
+    assert step.parent_ids == ((-1, 0, 0, 1),)
+    # Only the tree's own rows are rewritten; the fourth keeps whatever it had.
+    assert [row for row, _ in step.token_overrides] == [1, 2, 3]
+    assert [row for row, _ in step.position_overrides] == [2, 3]
+
+
+def test_a_tree_wider_than_the_scheduled_rows_still_falls_back() -> None:
+    step = _verify_step(
+        ["r0"], {"r0": _branched_payload()}, [3], [[11, 12]], [100]
+    )
+
+    assert not step.any_verified
+    assert step.branched is False
+
+
 def test_verify_step_leaves_a_flat_tree_alone() -> None:
     step = _verify_step(["r0"], {"r0": _chain_payload()}, [4], [[11, 21, 31]], [100])
 
@@ -623,3 +656,62 @@ def _slot_for_row_slot(step, row_slots: list[int]):
         return row_slots[step.anchor_rows[request] + offset]
 
     return slot_for_position
+
+
+def test_drafter_permutation_puts_the_accepted_path_first() -> None:
+    """The drafter reads its context as a prefix, so a branch must be reordered.
+
+    A chain accept already is a prefix and must produce an identity permutation:
+    that is what keeps every non-tree step byte-for-byte unchanged.
+    """
+
+    chain = path_permutation(
+        anchor_rows=[0],
+        accepted_node_indices=[[0, 1, 2]],
+        tree_nodes=[3],
+        max_slots=4,
+    )
+    assert chain.source == chain.destination == (0, 1, 2, 3)
+    assert chain.moved == 0
+
+    # Rows 2 and 4 were accepted: they must land at offsets 1 and 2.
+    branch = path_permutation(
+        anchor_rows=[10],
+        accepted_node_indices=[[1, 3]],
+        tree_nodes=[4],
+        max_slots=5,
+    )
+    assert branch.source == (10, 12, 14, 10, 10)
+    assert branch.destination == (10, 11, 12, 10, 10)
+    assert branch.moved == 2
+
+
+def test_drafter_permutation_keeps_each_request_inside_its_own_rows() -> None:
+    mixed = path_permutation(
+        anchor_rows=[0, 6],
+        accepted_node_indices=[[2], [0, 1]],
+        tree_nodes=[3, 3],
+        max_slots=4,
+    )
+
+    assert mixed.destination[:4] == (0, 1, 0, 0)
+    assert mixed.destination[4:] == (6, 7, 8, 6)
+    # Request 1 accepted node 2, i.e. row 3 past its own anchor.
+    assert mixed.source[1] == 3
+
+
+def test_drafter_permutation_rejects_a_path_outside_its_tree() -> None:
+    with pytest.raises(ValueError, match="node 9"):
+        path_permutation(
+            anchor_rows=[0],
+            accepted_node_indices=[[9]],
+            tree_nodes=[3],
+            max_slots=4,
+        )
+    with pytest.raises(ValueError, match="does not fit"):
+        path_permutation(
+            anchor_rows=[0],
+            accepted_node_indices=[[0, 1, 2]],
+            tree_nodes=[3],
+            max_slots=2,
+        )

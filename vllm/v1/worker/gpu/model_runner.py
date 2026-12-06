@@ -2804,6 +2804,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_attn_metadata = None
         self._ddtree_step = None
         self._ddtree_row_top1 = None
+        if self.speculator is not None:
+            # A permutation belongs to the step that produced it; the drafter
+            # consumes it in `propose`, and this keeps a skipped step from leaking
+            # one into the next.
+            self.speculator.ddtree_path_permutation = None
         if not (self._ddtree_verify_tree and self._ddtree_active):
             return
         num_reqs = input_batch.num_reqs
@@ -3190,6 +3195,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self._ddtree_trace:
             self._ddtree_row_slots = row_slots
             self._trace_ddtree_step(step, outcome, copies, decided, row_argmax)
+        if step.branched:
+            # The drafter runs after this, over these same rows: hand it the
+            # permutation that makes the committed path read as a prefix.
+            self._stash_ddtree_path_permutation(step, outcome)
         if not step.branched:
             self._check_ddtree_flat_outcome(
                 step, outcome, decided, num_sampled, num_rejected
@@ -3328,6 +3337,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "destination slot",
                 len(present),
             )
+
+    def _stash_ddtree_path_permutation(
+        self, step: "DDTreeVerifyStep", outcome: "DDTreeStepOutcome"
+    ) -> None:
+        """Tell the drafter how to read this step's committed path.
+
+        A branched accept commits scattered rows. The drafter reads its context as
+        a prefix (`num_ctx - num_rejected` rows), so it keeps the *rejected* rows
+        and anchors at the spine's tail. Permuting the row axis fixes both without
+        a kernel change; a chain accept needs nothing, so this is a no-op there.
+        """
+
+        if self.speculator is None or not step.branched:
+            return
+        from vllm.v1.spec_decode.ddtree.drafter_context import path_permutation
+
+        payloads = step.payloads
+        tree_nodes = [
+            payload.num_tree_nodes if payload is not None else 0 for payload in payloads
+        ]
+        if not any(tree_nodes):
+            return
+        accepted = [
+            outcome.accepted_node_indices[index] if outcome.decided[index] else ()
+            for index in range(len(payloads))
+        ]
+        permutation = path_permutation(
+            anchor_rows=step.anchor_rows,
+            accepted_node_indices=accepted,
+            tree_nodes=tree_nodes,
+            max_slots=1 + max(tree_nodes),
+        )
+        if not permutation.moved:
+            return
+        device = self.device
+        self.speculator.ddtree_path_permutation = (
+            torch.tensor(permutation.source, dtype=torch.long, device=device),
+            torch.tensor(permutation.destination, dtype=torch.long, device=device),
+        )
 
     def _trace_ddtree_step(
         self,

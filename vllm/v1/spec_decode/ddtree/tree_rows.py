@@ -426,13 +426,17 @@ def plan_verify_step(
 ) -> DDTreeVerifyStep:
     """Plan a batch's tree verification, per request.
 
-    A payload is verified only if it describes exactly the drafts this step
-    scheduled: its node count must equal the request's draft-row count and its
-    flat chain must be a prefix of the drafts the row carries. Anything else (a
-    tree wider than the scheduled rows, a trimmed batch, drafts replaced since
-    the tree was built, a tree too large for the mask's 64-bit slots) falls back
-    to chain verification, which is always correct -- it just accepts a prefix
-    instead of a path.
+    A payload is verified when it fits the rows this step scheduled: its node
+    count must not exceed the request's draft-row count, and its flat chain must
+    be a prefix of the drafts the row carries. Anything else (a tree wider than
+    the scheduled rows, a trimmed batch, drafts replaced since the tree was built,
+    a tree too large for the mask's 64-bit slots) falls back to chain
+    verification, which is always correct -- it just accepts a prefix instead of a
+    path.
+
+    A tree narrower than the rows is fine and is the reason `ddtree_budget` may be
+    smaller than the draft width: the unused rows keep their chain layout and the
+    mask never treats them as tree rows.
 
     Args:
         req_ids: Request ids in batch order.
@@ -485,7 +489,10 @@ def plan_verify_step(
             drafts += (-1,) * (width - len(drafts))
         payload = payload_by_req_id.get(req_id)
         if payload is not None and (
-            payload.num_tree_nodes != width
+            # A tree may use fewer rows than the step scheduled: the rows it does
+            # not use keep their chain layout, are never part of an accepted path,
+            # and the mask leaves them causal. It may not use more.
+            payload.num_tree_nodes > width
             # One anchor slot plus one slot per node must fit a 64-bit mask.
             or payload.num_tree_nodes >= MAX_VISIBLE_SLOTS
             or len(payload.flat_draft_token_ids) > width
