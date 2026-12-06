@@ -395,9 +395,18 @@ def _wait_ready(
             if status == 200:
                 return
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-            # Keep the reason: 'no response' hid a proxy swallowing the request
-            # for a whole timeout once.
-            last_status = f"failed ({type(exc).__name__}: {exc})"[:160]
+            # Distinguish "the HTTP server is not up yet" (normal while weights
+            # load) from a real probe failure: the bare 'Connection refused' in
+            # an error message reads like a failure and was mistaken for one.
+            reason = getattr(exc, "reason", exc)
+            # `ConnectionRefusedError` on Linux; some platforms report a
+            # timeout for a port nothing listens on, so match the text too.
+            if isinstance(reason, ConnectionRefusedError) or "refused" in str(
+                reason
+            ).lower():
+                last_status = "not listening yet"
+            else:
+                last_status = f"failed ({type(exc).__name__}: {exc})"[:160]
 
         elapsed = time.time() - started
         if elapsed >= model_fallback_after:

@@ -13,6 +13,7 @@ from utils import skip_unsupported
 import vllm.model_executor.determinism.batch_invariant as bi
 from vllm.model_executor.determinism.batch_invariant import (
     enable_batch_invariant_mode,
+    linear_batch_invariant,
     matmul_batch_invariant,
     matmul_persistent,
 )
@@ -222,3 +223,31 @@ def test_mm_out_dtype_keeps_aten_dtype_checks():
     out = torch.empty((4, 32), dtype=torch.bfloat16, device=DEVICE_TYPE)
     with pytest.raises(RuntimeError, match="dtype of the provided out tensor"):
         torch.mm(a, b, out_dtype=torch.float32, out=out)
+
+
+def test_linear_batch_invariant_handles_a_zero_width_input():
+    """A zero-width input has nothing to reduce, and F.linear says so.
+
+    `reshape(-1, 0)` cannot express the row count of an empty tensor, so the
+    batch-invariant path used to raise here. A checkpoint with a zero-rank Markov
+    head (DSpark with `markov_rank: 0`) reaches this on every proposal step, which
+    made the server die at startup under VLLM_BATCH_INVARIANT=1.
+    """
+
+    device = torch.device(DEVICE_TYPE)
+    dtype = torch.bfloat16
+    torch.manual_seed(0)
+    weight = torch.empty((5, 0), dtype=dtype, device=device)
+    bias = torch.randn((5,), dtype=dtype, device=device)
+
+    for leading in ((3,), (2, 3)):
+        x = torch.empty(*leading, 0, dtype=dtype, device=device)
+        expected = torch.nn.functional.linear(x, weight, bias)
+        out = linear_batch_invariant(x, weight, bias)
+        assert out.shape == expected.shape
+        assert torch.equal(out, expected)
+        # Without a bias the result is zeros, again like F.linear.
+        zeros = linear_batch_invariant(x, weight)
+        assert zeros.shape == expected.shape
+        assert not bool(zeros.any())
+

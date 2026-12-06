@@ -1145,6 +1145,18 @@ def rms_norm_batch_invariant(
 
 
 def linear_batch_invariant(input, weight, bias=None):
+    if input.shape[-1] == 0:
+        # A zero-width input has nothing to reduce, and `reshape(-1, 0)` cannot
+        # express the row count of an empty tensor. `F.linear` returns the bias
+        # (or zeros) here, so this must too. A checkpoint with a zero-rank
+        # Markov head (e.g. DSpark with `markov_rank: 0`) reaches this.
+        dtype = torch.promote_types(input.dtype, weight.dtype)
+        if bias is not None:
+            dtype = torch.promote_types(dtype, bias.dtype)
+        output = input.new_empty(*input.shape[:-1], weight.shape[0], dtype=dtype)
+        if bias is None:
+            return output.zero_()
+        return output.copy_(bias.expand_as(output))
     if bias is not None:
         bias = bias.expand(weight.shape[0])
     output = mm_batch_invariant(
