@@ -351,6 +351,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_trace_steps = 0
         self._ddtree_trace_tokens = 0
         self._ddtree_layout_reported = False
+        self._ddtree_applied_reported = False
         self._ddtree_row_slots: list[int] | None = None
         # Diagnostics that are wrong by construction; see `envs.py`.
         self._ddtree_diag_causal = envs.VLLM_DDTREE_DIAG_CAUSAL
@@ -2853,6 +2854,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return
 
         self._write_ddtree_rows(input_batch, step)
+        if self._ddtree_trace and step.branched and not self._ddtree_applied_reported:
+            self._ddtree_applied_reported = True
+            self._report_ddtree_applied(input_batch, step)
         self._ddtree_attn_metadata = self._build_ddtree_attn_metadata(step)
         if not self._ddtree_verify_reported:
             self._ddtree_verify_reported = True
@@ -3173,7 +3177,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         decided = [index for index, flag in enumerate(outcome.decided) if flag]
         if self._ddtree_trace:
             self._ddtree_row_slots = row_slots
-            self._trace_ddtree_step(step, outcome, copies, decided)
+            self._trace_ddtree_step(step, outcome, copies, decided, row_argmax)
         if not step.branched:
             self._check_ddtree_flat_outcome(
                 step, outcome, decided, num_sampled, num_rejected
@@ -3240,6 +3244,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         outcome: "DDTreeStepOutcome",
         copies: dict[int, tuple[tuple[int, int], ...]],
         decided: list[int],
+        row_argmax: list[int],
     ) -> None:
         """Log one line for a step that verified trees (VLLM_DDTREE_TRACE=1).
 
@@ -3267,7 +3272,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return
         if not self._ddtree_layout_reported:
             self._ddtree_layout_reported = True
-            self._report_ddtree_layout(step, decided[0])
+            self._report_ddtree_layout(step, decided[0], row_argmax)
         if self._ddtree_trace_tokens >= _DDTREE_TRACE_TOKEN_LIMIT:
             return
         self._ddtree_trace_tokens += 1
@@ -3293,12 +3298,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             shape or "-",
         )
 
-    def _report_ddtree_layout(self, step: "DDTreeVerifyStep", index: int) -> None:
-        """Log one branched step's rows: token, position, slot and mask bits.
+    def _report_ddtree_layout(
+        self, step: "DDTreeVerifyStep", index: int, row_argmax: list[int]
+    ) -> None:
+        """Log one branched step's rows: token, position, slot, mask bits, argmax.
 
         The visibility table is built on the host and then baked into a compiled
         kernel, so this line is the only place the two can be compared: it is what
-        the kernel was told, and the walk's outcome is what it did with it.
+        the kernel was told, and `top1` is what it produced for that row.
         """
 
         payload = step.payloads[index]
@@ -3319,13 +3326,49 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             row = anchor_row + offset
             slot = slots[row] if row < len(slots) else -1
             logger.info(
-                "DDTree layout:   row=%d tok=%s pos=%d slot=%d bits=0b%s",
+                "DDTree layout:   row=%d tok=%s pos=%d slot=%d bits=0b%s top1=%s",
                 offset,
                 tokens[offset],
                 step.anchor_positions[index] + depth,
                 slot,
                 format(bits[offset], "b").zfill(len(depths)),
+                row_argmax[row] if row < len(row_argmax) else "?",
             )
+
+    def _report_ddtree_applied(
+        self, input_batch: "InputBatch", step: "DDTreeVerifyStep"
+    ) -> None:
+        """Read the tree rows back from the batch after the rewrite.
+
+        The plan says what the rows should hold; this says what the model will
+        actually read, which is the half the mask was built for.
+        """
+
+        request = next(
+            (
+                index
+                for index, payload in enumerate(step.payloads)
+                if payload is not None
+            ),
+            None,
+        )
+        if request is None:
+            return
+        anchor_row = step.anchor_rows[request]
+        width = step.draft_widths[request]
+        rows = torch.arange(
+            anchor_row, anchor_row + width + 1, device=input_batch.input_ids.device
+        )
+        tokens = input_batch.input_ids[rows].tolist()
+        positions = input_batch.positions[rows].tolist()
+        logger.info(
+            "DDTree applied: req=%s rows=%s",
+            step.req_ids[request],
+            ",".join(
+                f"{token}@{position}"
+                for token, position in zip(tokens, positions)
+            ),
+        )
 
     def _check_ddtree_flat_outcome(
         self,
