@@ -381,6 +381,25 @@ def test_comparing_runs_with_disjoint_prompts_shares_nothing() -> None:
     assert shared == 0
 
 
+def test_a_truncated_run_is_a_prefix_match_not_a_divergence() -> None:
+    """A shorter max_tokens is not a difference: the texts agree as far as both ran.
+
+    The earlier crash-and-misread pair: C2 ran 32 tokens against a 256-token
+    reference and was reported as diverging exactly where it stopped.
+    """
+
+    long_run = _result("0", ["Finally, explain how to determine"], ["length"])
+    short_run = _result("C2", ["Finally,"], ["length"])
+
+    problems, notes, shared = _compare_by_prompt(
+        long_run, ["p"], short_run, ["p"]
+    )
+
+    assert problems == []
+    assert shared == 1
+    assert any("prefix" in note for note in notes)
+
+
 class _Ok(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         body = b'{"data": []}'

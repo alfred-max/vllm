@@ -885,6 +885,7 @@ def _compare_by_prompt(
     )
     right = _keyed_generations(other_prompts, other.texts, other.finish_reasons)
     problems: list[str] = []
+    prefix_matches = 0
     for (prompt, trial), (left_text, left_finish) in left.items():
         if (prompt, trial) not in right:
             continue
@@ -897,12 +898,22 @@ def _compare_by_prompt(
                     f"({left_finish!r} vs {right_finish!r})"
                 )
             continue
+        # One run hitting max_tokens first is not a divergence: the texts agree
+        # as far as the shorter one went, which is all it could test.
+        if left_text.startswith(right_text) or right_text.startswith(left_text):
+            prefix_matches += 1
+            continue
         problems.append(
             _diff_generation(
                 where, left_text, right_text, baseline.group.name, other.group.name
             )
         )
     notes: list[str] = []
+    if prefix_matches:
+        notes.append(
+            f"{prefix_matches} generation(s) matched as a prefix (one run hit "
+            "max_tokens first)"
+        )
     missing_left = sum(1 for key in left if key not in right)
     missing_right = sum(1 for key in right if key not in left)
     if missing_left:

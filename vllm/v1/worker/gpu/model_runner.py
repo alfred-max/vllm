@@ -3269,12 +3269,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         tokens = list(outcome.accepted_token_ids[index])
         if outcome.bonus_token_ids[index] >= 0:
             tokens.append(outcome.bonus_token_ids[index])
+        payload = step.payloads[index]
+        shape = ""
+        if payload is not None:
+            shape = ",".join(
+                f"{parent}/{depth}"
+                for parent, depth in zip(
+                    payload.parent_indices, payload.node_depths
+                )
+            )
         logger.info(
-            "DDTree committed: step=%d req=%s accepted=%d committed=%s",
+            "DDTree committed: step=%d req=%s accepted=%d committed=%s tree=%s",
             self._ddtree_trace_steps,
             step.req_ids[index],
             len(outcome.accepted_token_ids[index]),
             ",".join(str(token) for token in tokens),
+            shape or "-",
         )
 
     def _check_ddtree_flat_outcome(
