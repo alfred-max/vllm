@@ -213,6 +213,9 @@ logger = init_logger(__name__)
 
 # Cap on `DDTree committed:` lines per worker, so a long trace run stays readable.
 _DDTREE_TRACE_TOKEN_LIMIT = 600
+# How many branched steps get a full per-row layout dump. Three is enough to see
+# a step that accepts a node, the step that follows it, and a third for contrast.
+_DDTREE_TRACE_LAYOUT_LIMIT = 3
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -350,7 +353,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._ddtree_trace = envs.VLLM_DDTREE_TRACE
         self._ddtree_trace_steps = 0
         self._ddtree_trace_tokens = 0
-        self._ddtree_layout_reported = False
+        self._ddtree_layout_reports = 0
         self._ddtree_applied_reported = False
         self._ddtree_row_slots: list[int] | None = None
         # Diagnostics that are wrong by construction; see `envs.py`.
@@ -3270,10 +3273,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if not decided or not step.branched:
             return
-        if not self._ddtree_layout_reported and not step.req_ids[
-            decided[0]
-        ].startswith("_"):
-            self._ddtree_layout_reported = True
+        if (
+            self._ddtree_layout_reports < _DDTREE_TRACE_LAYOUT_LIMIT
+            and not step.req_ids[decided[0]].startswith("_")
+        ):
+            self._ddtree_layout_reports += 1
             self._report_ddtree_layout(step, decided[0], row_argmax)
         if self._ddtree_trace_tokens >= _DDTREE_TRACE_TOKEN_LIMIT:
             return

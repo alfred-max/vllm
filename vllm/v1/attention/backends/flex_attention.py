@@ -71,10 +71,20 @@ def _report_ddtree_metadata(attn_metadata: "FlexAttentionMetadata") -> None:
     if bits is None and counts is None:
         return
     _ddtree_metadata_logged = True
+
+    def head(tensor: torch.Tensor | None, count: int = 4) -> list[int] | None:
+        return None if tensor is None else tensor.tolist()[:count]
+
     logger.info(
         "DDTree flex metadata: visible_bits=%s num_tree_tokens=%s",
         None if bits is None else (tuple(bits.shape), str(bits.dtype)),
         None if counts is None else counts.tolist()[:8],
+    )
+    logger.info(
+        "DDTree flex offsets: decode_offset=%s seq_lens=%s starts=%s",
+        head(getattr(attn_metadata, "decode_offset", None)),
+        head(getattr(attn_metadata, "seq_lens", None)),
+        head(getattr(attn_metadata, "query_start_loc", None), 5),
     )
 
 torch._dynamo.config.recompile_limit = 16

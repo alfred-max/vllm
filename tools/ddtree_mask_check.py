@@ -26,12 +26,19 @@ from vllm.v1.attention.backends.flex_attention import ddtree_logical_mask
 def _expect(
     bits: list[int], width: int, prefix_len: int, kv_len: int
 ) -> list[list[bool]]:
-    """Ancestor visibility: every prefix key, plus the slots this row's bits name."""
+    """Ancestor visibility: every prefix key, plus the slots this row's bits name.
+
+    Slot 0 is the anchor row, which keeps the causal base mask rather than the
+    tree table, so its expectation is "every key up to the anchor".
+    """
 
     rows: list[list[bool]] = []
     for slot in range(width):
         row: list[bool] = []
         for key in range(kv_len):
+            if slot == 0:
+                row.append(key <= prefix_len)
+                continue
             if key < prefix_len:
                 row.append(True)
                 continue
@@ -80,11 +87,11 @@ def main(argv: list[str] | None = None) -> int:
         visible_bits = torch.tensor([bits], dtype=torch.int64, device=device)
         num_tree_tokens = torch.tensor([width - 1], dtype=torch.int64, device=device)
         decode_offset = torch.tensor([anchor], dtype=torch.int64, device=device)
-        # `base_mask` is what a causal layout would allow; the tree answer must be
-        # the stricter one, so a permissive base makes any extra visibility show.
-        base_mask = torch.ones(
-            (1, 1, width, kv_len), dtype=torch.bool, device=device
-        )
+        # A causal base: the anchor row keeps it, so it must be a real causal mask
+        # or slot 0 "reads" the whole block and the check reports a false leak.
+        base_mask = (
+            kv_idx.view(1, 1, 1, -1) <= q_idx.view(1, 1, -1, 1)
+        ).expand(1, 1, width, kv_len).clone()
         mask = ddtree_logical_mask(
             base_mask=base_mask,
             q_req=torch.zeros((1, 1, width, 1), dtype=torch.int64, device=device),
