@@ -17,6 +17,7 @@ from tools.ddtree_ab_parity import (
     SpecMetrics,
     TraceTotals,
     _compare,
+    _compare_by_prompt,
     _env_prefix,
     _http,
     _load_prompts,
@@ -352,6 +353,32 @@ def test_no_trace_says_which_of_three_causes_it_was() -> None:
     assert "VLLM_DDTREE" in _trace_problems(none, "flat", plain)[0]
     other = "INFO DDTree attn metadata built"
     assert "VLLM_DDTREE_TRACE" in _trace_problems(none, "flat", other)[0]
+
+
+def test_comparing_runs_with_different_prompt_sets_aligns_by_prompt() -> None:
+    """Saved runs are compared after the fact, and they need not cover the same
+    prompts: comparing by position then pits one prompt against another.
+    """
+
+    three = _result("A", ["sky", "palindrome", "primes"], ["x", "y", "z"])
+    one = _result("C2", ["primes"], ["z"])
+    problems, notes, shared = _compare_by_prompt(
+        three, ["sky", "palindrome", "primes"], one, ["primes"]
+    )
+
+    assert problems == []
+    assert shared == 1
+    assert any("only in A" in note for note in notes)
+
+
+def test_comparing_runs_with_disjoint_prompts_shares_nothing() -> None:
+    left = _result("A", ["sky"], ["x"])
+    right = _result("B", ["primes"], ["x"])
+
+    problems, _notes, shared = _compare_by_prompt(left, ["sky"], right, ["primes"])
+
+    assert problems == []
+    assert shared == 0
 
 
 class _Ok(BaseHTTPRequestHandler):

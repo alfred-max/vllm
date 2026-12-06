@@ -810,6 +810,19 @@ def _first_difference(left: str, right: str) -> tuple[int, int]:
     return -1, 0
 
 
+def _diff_generation(
+    where: str, left: str, right: str, left_label: str, right_label: str
+) -> str:
+    offset, _kind = _first_difference(left, right)
+    start = max(offset - 40, 0)
+    return (
+        f"{where}: diverges at char {offset}/{len(left)} "
+        f"({len(right)} chars)\n"
+        f"      {left_label}: ...{left[start:offset + 40]!r}\n"
+        f"      {right_label}: ...{right[start:offset + 40]!r}"
+    )
+
+
 def _compare(
     baseline: GroupResult, other: GroupResult, prompts: list[str]
 ) -> list[str]:
@@ -833,15 +846,70 @@ def _compare(
                 f"{other.finish_reasons[index]!r})"
             )
             continue
-        offset, _kind = _first_difference(left, right)
-        start = max(offset - 40, 0)
         problems.append(
-            f"{where}: diverges at char {offset}/{len(left)} "
-            f"({len(right)} chars)\n"
-            f"      {baseline.group.name}: ...{left[start:offset + 40]!r}\n"
-            f"      {other.group.name}: ...{right[start:offset + 40]!r}"
+            _diff_generation(
+                where, left, right, baseline.group.name, other.group.name
+            )
         )
     return problems
+
+
+def _keyed_generations(
+    prompts: list[str], texts: list[str], finishes: list[str]
+) -> dict[tuple[str, int], tuple[str, str]]:
+    """(prompt, trial) -> (text, finish_reason), so runs can differ in prompt set."""
+
+    width = len(prompts) or 1
+    keyed: dict[tuple[str, int], tuple[str, str]] = {}
+    for index, text in enumerate(texts):
+        prompt = prompts[index % width] if prompts else ""
+        finish = finishes[index] if index < len(finishes) else ""
+        keyed[(prompt, index // width)] = (text, finish)
+    return keyed
+
+
+def _compare_by_prompt(
+    baseline: GroupResult,
+    baseline_prompts: list[str],
+    other: GroupResult,
+    other_prompts: list[str],
+) -> tuple[list[str], list[str], int]:
+    """Diff two runs over the prompts they share, whatever order they ran in.
+
+    Comparing saved files by position is wrong as soon as one run covered fewer
+    prompts than the other: the same index is a different prompt.
+    """
+
+    left = _keyed_generations(
+        baseline_prompts, baseline.texts, baseline.finish_reasons
+    )
+    right = _keyed_generations(other_prompts, other.texts, other.finish_reasons)
+    problems: list[str] = []
+    for (prompt, trial), (left_text, left_finish) in left.items():
+        if (prompt, trial) not in right:
+            continue
+        right_text, right_finish = right[(prompt, trial)]
+        where = f"trial {trial} prompt {prompt[:40]!r}"
+        if left_text == right_text:
+            if left_finish != right_finish:
+                problems.append(
+                    f"{where}: tokens match but finish_reason differs "
+                    f"({left_finish!r} vs {right_finish!r})"
+                )
+            continue
+        problems.append(
+            _diff_generation(
+                where, left_text, right_text, baseline.group.name, other.group.name
+            )
+        )
+    notes: list[str] = []
+    missing_left = sum(1 for key in left if key not in right)
+    missing_right = sum(1 for key in right if key not in left)
+    if missing_left:
+        notes.append(f"{missing_left} generation(s) only in {baseline.group.name}")
+    if missing_right:
+        notes.append(f"{missing_right} generation(s) only in {other.group.name}")
+    return problems, notes, len(left) - missing_left
 
 
 def _format_metrics(metrics: SpecMetrics | None) -> str:
@@ -1060,7 +1128,6 @@ def _write_result(
 def _read_result(path: Path) -> tuple[GroupResult, dict]:
     payload = json.loads(path.read_text())
     return _payload_result(payload, label=path.stem), payload
-    return result, payload
 
 
 def _compare_files(paths: list[str]) -> int:
@@ -1078,19 +1145,47 @@ def _compare_files(paths: list[str]) -> int:
 
     invalid = False
     for path, (_result, payload) in zip(paths[1:], loaded[1:]):
-        for key in ("max_tokens", "trials", "served_model_name"):
+        if payload.get("served_model_name") != baseline_payload.get(
+            "served_model_name"
+        ):
+            print(
+                f"  INVALID: {path} served "
+                f"{payload.get('served_model_name')!r} but {paths[0]} served "
+                f"{baseline_payload.get('served_model_name')!r}"
+            )
+            invalid = True
+        for key in ("max_tokens", "trials"):
             if payload.get(key) != baseline_payload.get(key):
+                # A shorter run is still a valid prefix comparison; a different
+                # max_tokens is worth knowing about, not worth refusing.
                 print(
-                    f"  INVALID: {path} has {key}={payload.get(key)!r} but "
-                    f"{paths[0]} has {baseline_payload.get(key)!r}"
+                    f"  note: {path} has {key}={payload.get(key)!r} but "
+                    f"{paths[0]} has {baseline_payload.get(key)!r}; comparing the "
+                    "common prefix"
                 )
-                invalid = True
 
     failures = 0
-    for path, (result, _payload) in zip(paths[1:], loaded[1:]):
-        problems = _compare(baseline, result, prompts)
+    compared = 0
+    for path, (result, payload) in zip(paths[1:], loaded[1:]):
+        other_prompts = list(payload.get("prompts") or [""] * len(result.texts))
+        problems, notes, shared = _compare_by_prompt(
+            baseline, prompts, result, other_prompts
+        )
+        for note in notes:
+            print(f"  note: {note}")
+        if not shared:
+            print(
+                f"  INVALID: {path} shares no prompt with {paths[0]}, so there is "
+                "nothing to compare"
+            )
+            invalid = True
+            continue
+        compared += shared
         if not problems:
-            print(f"\n  {result.group.name} == {baseline.group.name}, token for token")
+            print(
+                f"\n  {result.group.name} == {baseline.group.name}, token for token "
+                f"({shared} generation(s))"
+            )
             continue
         failures += 1
         print(
@@ -1104,7 +1199,7 @@ def _compare_files(paths: list[str]) -> int:
     if failures:
         return 1
     names = " == ".join(result.group.name for result, _ in loaded)
-    print(f"\n  parity: {names}, token for token ({len(baseline.texts)} generation(s))")
+    print(f"\n  parity: {names}, token for token ({compared} generation(s))")
     return 0
 
 
