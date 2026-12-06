@@ -467,12 +467,29 @@ def test_verify_step_rewrites_a_branched_tree() -> None:
     # drafter's chain, which for a branches-first tree is the same token order
     # here but not necessarily a path.
     assert step.token_overrides == ((1, 11), (2, 12), (3, 21))
-    # 12 moves from row position 102 back to its depth position 101, and 21 from
-    # 103 to 102.
-    assert step.position_overrides == ((2, 101), (3, 102))
+    # 12 sits one row after the position its depth calls for, and so does 21, so
+    # both get -1. Deltas, not positions: the plan's anchor can be ahead of the
+    # rows the batch actually computes, and only the offset is exact.
+    assert step.position_overrides == ((2, -1), (3, -1))
     # Slot 0 is the anchor, root children read it, and 21 reads slot 1.
     assert step.parent_ids == ((-1, 0, 0, 1),)
     assert step.num_tree_tokens == (3,)
+
+
+def test_position_deltas_do_not_depend_on_the_anchor_position() -> None:
+    """The anchor is a scheduling estimate; the layout must not depend on it.
+
+    A stale-by-k anchor used to shift every rewritten row's RoPE position by k,
+    which produced plausible-but-wrong logits at exactly the rows a branched tree
+    moves.
+    """
+
+    payloads = {"r0": _branched_payload()}
+    early = _verify_step(["r0"], payloads, [4], [[11, 12, 21]], [7])
+    late = _verify_step(["r0"], payloads, [4], [[11, 12, 21]], [100])
+
+    assert early.position_overrides == late.position_overrides == ((2, -1), (3, -1))
+    assert early.token_overrides == late.token_overrides
 
 
 def test_verify_step_leaves_a_flat_tree_alone() -> None:

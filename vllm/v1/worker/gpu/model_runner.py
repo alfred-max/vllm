@@ -3031,17 +3031,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 device=device,
             )
         if step.position_overrides:
-            input_batch.positions[
-                torch.tensor(
-                    [row for row, _ in step.position_overrides],
-                    dtype=torch.long,
-                    device=device,
-                )
-            ] = torch.tensor(
-                [position for _, position in step.position_overrides],
+            # A delta, not an absolute position: the plan's anchor comes from a
+            # scheduling estimate that can be ahead of the rows this batch
+            # actually computes, and only the offset is exact.
+            rows = torch.tensor(
+                [row for row, _ in step.position_overrides],
+                dtype=torch.long,
+                device=device,
+            )
+            deltas = torch.tensor(
+                [delta for _, delta in step.position_overrides],
                 dtype=input_batch.positions.dtype,
                 device=device,
             )
+            input_batch.positions[rows] += deltas
 
     def _build_ddtree_attn_metadata(
         self, step: "DDTreeVerifyStep"
@@ -3328,6 +3331,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         bits = step.visible_bits[index]
         anchor_row = step.anchor_rows[index]
         slots = self._ddtree_row_slots or []
+        deltas = dict(step.position_overrides)
         depths = [0, *payload.node_depths]
         tokens: list[object] = ["anchor", *payload.tree_token_ids]
         logger.info(
@@ -3340,10 +3344,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             row = anchor_row + offset
             slot = slots[row] if row < len(slots) else -1
             logger.info(
-                "DDTree layout:   row=%d tok=%s pos=%d slot=%d bits=0b%s top1=%s",
+                "DDTree layout:   row=%d tok=%s depth=%d delta=%+d slot=%d "
+                "bits=0b%s top1=%s",
                 offset,
                 tokens[offset],
-                step.anchor_positions[index] + depth,
+                depth,
+                deltas.get(row, 0),
                 slot,
                 format(bits[offset], "b").zfill(len(depths)),
                 row_argmax[row] if row < len(row_argmax) else "?",

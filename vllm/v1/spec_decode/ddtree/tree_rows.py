@@ -389,8 +389,12 @@ class DDTreeVerifyStep:
         num_tree_tokens: Tree nodes per request, 0 for a chain request.
         token_overrides: ``(global row, token)`` the batch must carry instead of
             the flat chain's token.
-        position_overrides: ``(global row, position)`` for rows whose RoPE
-            position is depth based rather than row based.
+        position_overrides: ``(global row, delta)`` for rows whose RoPE position
+            is depth based rather than row based: the row's position must have
+            ``delta`` added. A delta, not an absolute position, because the
+            anchor's position comes from a scheduling estimate that can run ahead
+            of the rows actually being computed; only the offset between a row
+            and its successors is exact.
         branched: Whether any verified tree branches, i.e. whether an
             ancestor-only mask is needed at all.
     """
@@ -521,8 +525,9 @@ def plan_verify_step(
                 continue
             token_overrides.append((tree_row, plan.token_ids[tree_row]))
             linear_position = anchor_position + tree_row - anchor_row
-            if plan.positions[tree_row] != linear_position:
-                position_overrides.append((tree_row, plan.positions[tree_row]))
+            delta = plan.positions[tree_row] - linear_position
+            if delta:
+                position_overrides.append((tree_row, delta))
 
     return DDTreeVerifyStep(
         req_ids=tuple(req_ids),
