@@ -3232,6 +3232,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if not pairs:
                 continue
             group = self.kv_cache_config.kv_cache_groups[group_id]
+            # `group.layer_names` is every layer sharing this block table, which on
+            # a DSpark checkpoint is the target's layers *and* the drafter's: the
+            # measured group is 41 layers (36 + 5). Moving the drafter's K/V is a
+            # partial compaction -- it was computed under the drafter's causal
+            # mask, so it is not the committed path's K/V -- and the rest of that
+            # gap is the unported drafter-context recomputation (see the design
+            # note). It costs acceptance, not correctness.
             caches = [
                 cache
                 for name in group.layer_names

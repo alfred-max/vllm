@@ -252,6 +252,10 @@ class GroupResult:
     log_path: Path
     problems: list[str]
     warnings: list[str]
+    # Per-generation `choices[0].logprobs` when the run asked for them; only a
+    # run without a verifier may, and it is what tells a near-tie apart from a
+    # wrong KV read.
+    logprobs: list[dict | None] = field(default_factory=list)
 
 
 def _free_port() -> int:
@@ -552,7 +556,8 @@ def _complete(
     max_tokens: int,
     ignore_eos: bool,
     timeout: float,
-) -> tuple[str, str]:
+    logprobs: int = 0,
+) -> tuple[str, str, dict | None]:
     payload: dict[str, object] = {
         "model": model,
         "prompt": prompt,
@@ -561,13 +566,19 @@ def _complete(
     }
     if ignore_eos:
         payload["ignore_eos"] = True
+    if logprobs > 0:
+        payload["logprobs"] = logprobs
     status, body = _http(f"{base_url}/v1/completions", payload, timeout=timeout)
     if status != 200:
         raise RuntimeError(
             f"completion failed with {status}: {body.decode(errors='replace')[:500]}"
         )
     choice = json.loads(body)["choices"][0]
-    return choice["text"], str(choice.get("finish_reason"))
+    return (
+        choice["text"],
+        str(choice.get("finish_reason")),
+        choice.get("logprobs"),
+    )
 
 
 def _parse_gpu_used_mib(text: str) -> int | None:
@@ -728,7 +739,7 @@ def _run_group(
             before = _fetch_spec_metrics(base_url)
             for _trial in range(args.trials):
                 for index, prompt in enumerate(prompts):
-                    text, finish = _complete(
+                    text, finish, _logprobs = _complete(
                         base_url,
                         args.served_model_name,
                         prompt,
@@ -810,6 +821,16 @@ def _first_difference(left: str, right: str) -> tuple[int, int]:
     return -1, 0
 
 
+@dataclass
+class Divergence:
+    """One generation where the candidate's text left the reference's."""
+
+    where: str
+    reference: str
+    candidate: str
+    logprobs: dict | None
+
+
 def _diff_generation(
     where: str, left: str, right: str, left_label: str, right_label: str
 ) -> str:
@@ -854,6 +875,50 @@ def _compare(
     return problems
 
 
+def _divergence_margin(
+    logprobs: dict | None, reference: str, candidate: str
+) -> tuple[float | None, str]:
+    """Nats between the reference's choice and the token the candidate put there.
+
+    A verifier computes a tree row's logits in a batch whose attention mask and
+    row set differ from a plain decode's, so its logits are not bit-identical and
+    a near tie can legitimately flip. Without this number "the tree committed the
+    wrong token" and "the tree picked the second-best token by 0.1 nats" look the
+    same, and only the first is a bug.
+    """
+
+    tokens = (logprobs or {}).get("tokens") or []
+    tops = (logprobs or {}).get("top_logprobs") or []
+    offset, _kind = _first_difference(reference, candidate)
+    if offset < 0 or not tokens:
+        return None, ""
+    start = 0
+    for index, token in enumerate(tokens):
+        end = start + len(token)
+        if end > offset or index == len(tokens) - 1:
+            table = tops[index] if index < len(tops) else {}
+            if not table:
+                return None, ""
+            chosen = table.get(token)
+            if chosen is None:
+                chosen = max(table.values())
+            rest = candidate[start:]
+            alternative = None
+            for alt, value in table.items():
+                if alt and alt != token and rest.startswith(alt):
+                    if alternative is None or len(alt) > len(alternative[0]):
+                        alternative = (alt, value)
+            if alternative is None:
+                return None, ""
+            return (
+                chosen - alternative[1],
+                f"{alternative[0]!r} ({alternative[1]:.3f}) vs {token!r} "
+                f"({chosen:.3f})",
+            )
+        start = end
+    return None, ""
+
+
 def _keyed_generations(
     prompts: list[str], texts: list[str], finishes: list[str]
 ) -> dict[tuple[str, int], tuple[str, str]]:
@@ -868,23 +933,43 @@ def _keyed_generations(
     return keyed
 
 
+def _keyed_logprobs(
+    prompts: list[str], logprobs: list[dict | None]
+) -> dict[tuple[str, int], dict]:
+    """Same keys as `_keyed_generations`, for the runs that requested logprobs."""
+
+    width = len(prompts) or 1
+    keyed: dict[tuple[str, int], dict] = {}
+    for index, entry in enumerate(logprobs):
+        if entry is None:
+            continue
+        prompt = prompts[index % width] if prompts else ""
+        keyed[(prompt, index // width)] = entry
+    return keyed
+
+
 def _compare_by_prompt(
     baseline: GroupResult,
     baseline_prompts: list[str],
     other: GroupResult,
     other_prompts: list[str],
-) -> tuple[list[str], list[str], int]:
+) -> tuple[list[str], list[str], int, list[Divergence]]:
     """Diff two runs over the prompts they share, whatever order they ran in.
 
     Comparing saved files by position is wrong as soon as one run covered fewer
     prompts than the other: the same index is a different prompt.
+
+    Returns the problems, the notes, how many generations were compared, and the
+    divergences themselves so a caller can grade them with logprobs.
     """
 
     left = _keyed_generations(
         baseline_prompts, baseline.texts, baseline.finish_reasons
     )
     right = _keyed_generations(other_prompts, other.texts, other.finish_reasons)
+    left_logprobs = _keyed_logprobs(baseline_prompts, baseline.logprobs)
     problems: list[str] = []
+    divergences: list[Divergence] = []
     prefix_matches = 0
     for (prompt, trial), (left_text, left_finish) in left.items():
         if (prompt, trial) not in right:
@@ -908,6 +993,14 @@ def _compare_by_prompt(
                 where, left_text, right_text, baseline.group.name, other.group.name
             )
         )
+        divergences.append(
+            Divergence(
+                where=where,
+                reference=left_text,
+                candidate=right_text,
+                logprobs=left_logprobs.get((prompt, trial)),
+            )
+        )
     notes: list[str] = []
     if prefix_matches:
         notes.append(
@@ -920,7 +1013,7 @@ def _compare_by_prompt(
         notes.append(f"{missing_left} generation(s) only in {baseline.group.name}")
     if missing_right:
         notes.append(f"{missing_right} generation(s) only in {other.group.name}")
-    return problems, notes, len(left) - missing_left
+    return problems, notes, len(left) - missing_left, divergences
 
 
 def _format_metrics(metrics: SpecMetrics | None) -> str:
@@ -1011,18 +1104,21 @@ def _run_attached(args: argparse.Namespace, prompts: list[str]) -> int:
         print("  warning: no spec-decode counters in /metrics; acceptance is unknown")
     texts: list[str] = []
     finish_reasons: list[str] = []
+    logprobs: list[dict | None] = []
     for _trial in range(args.trials):
         for index, prompt in enumerate(prompts):
-            text, reason = _complete(
+            text, reason, choice_logprobs = _complete(
                 base_url,
                 args.served_model_name,
                 prompt,
                 max_tokens=args.max_tokens,
                 ignore_eos=args.ignore_eos,
                 timeout=args.request_timeout,
+                logprobs=args.logprobs,
             )
             texts.append(text)
             finish_reasons.append(reason)
+            logprobs.append(choice_logprobs)
             print(
                 f"    [{len(texts):2d}/{len(prompts) * args.trials}] "
                 f"prompt {index} -> {len(text)} char(s), {reason}"
@@ -1055,6 +1151,7 @@ def _run_attached(args: argparse.Namespace, prompts: list[str]) -> int:
         log_path=log_path,
         problems=problems,
         warnings=[],
+        logprobs=logprobs,
     )
 
     print(f"\n  {_format_metrics(metrics)}")
@@ -1083,6 +1180,7 @@ def _result_payload(
         "trace_expect": args.trace_expect,
         "texts": result.texts,
         "finish_reasons": result.finish_reasons,
+        "logprobs": result.logprobs or None,
         "trace": {
             "steps": result.trace.steps,
             "branched_steps": result.trace.branched_steps,
@@ -1132,6 +1230,7 @@ def _payload_result(payload: dict, label: str = "run") -> GroupResult:
         log_path=Path("<saved>"),
         problems=[],
         warnings=[],
+        logprobs=list(payload.get("logprobs") or []),
     )
 
 
@@ -1148,8 +1247,13 @@ def _read_result(path: Path) -> tuple[GroupResult, dict]:
     return _payload_result(payload, label=path.stem), payload
 
 
-def _compare_files(paths: list[str]) -> int:
-    """Diff saved runs; the first file is the reference."""
+def _compare_files(paths: list[str], tolerance: float = 1.0) -> int:
+    """Diff saved runs; the first file is the reference.
+
+    A divergence is tolerated when the reference's own logprobs say the two
+    choices were within `tolerance` nats of each other; anything wider is a
+    failure, and without reference logprobs every divergence is a failure.
+    """
 
     loaded = [_read_result(Path(path)) for path in paths]
     baseline, baseline_payload = loaded[0]
@@ -1184,9 +1288,10 @@ def _compare_files(paths: list[str]) -> int:
 
     failures = 0
     compared = 0
+    near_ties = 0
     for path, (result, payload) in zip(paths[1:], loaded[1:]):
         other_prompts = list(payload.get("prompts") or [""] * len(result.texts))
-        problems, notes, shared = _compare_by_prompt(
+        problems, notes, shared, divergences = _compare_by_prompt(
             baseline, prompts, result, other_prompts
         )
         for note in notes:
@@ -1199,7 +1304,31 @@ def _compare_files(paths: list[str]) -> int:
             invalid = True
             continue
         compared += shared
-        if not problems:
+        # A verifier's logits are not bit-identical to a plain decode's, because
+        # its attention mask and row set differ. Grade each divergence by how
+        # much probability separated the two choices: a flip that costs a tenth
+        # of a nat is the numerics floor, a flip that costs several is a bug.
+        hard = list(problems)
+        tolerated: list[str] = []
+        for divergence in divergences:
+            margin, detail = _divergence_margin(
+                divergence.logprobs,
+                divergence.reference,
+                divergence.candidate,
+            )
+            if margin is None:
+                continue
+            message = (
+                f"{divergence.where}: diverges at a near tie, margin "
+                f"{margin:.2f} nats ({detail})"
+            )
+            if margin <= tolerance:
+                near_ties += 1
+                tolerated.append(message)
+                hard = [item for item in hard if divergence.where not in item]
+        for message in tolerated:
+            print(f"  - {message}")
+        if not hard:
             print(
                 f"\n  {result.group.name} == {baseline.group.name}, token for token "
                 f"({shared} generation(s))"
@@ -1208,14 +1337,21 @@ def _compare_files(paths: list[str]) -> int:
         failures += 1
         print(
             f"\n=== {result.group.name} vs {baseline.group.name}: "
-            f"{len(problems)} problem(s)"
+            f"{len(hard)} problem(s)"
         )
-        for problem in problems:
+        for problem in hard:
             print(f"  - {problem}")
     if invalid:
         return 2
     if failures:
         return 1
+    if near_ties:
+        print(
+            f"\n  parity: all comparable runs agree except {near_ties} near tie(s) "
+            f"within {tolerance:.2f} nats (a verifier cannot be bit-identical to a "
+            "plain decode)"
+        )
+        return 0
     names = " == ".join(result.group.name for result, _ in loaded)
     print(f"\n  parity: {names}, token for token ({compared} generation(s))")
     return 0
@@ -1253,6 +1389,20 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--out", help="Where to save the attached run (JSON) for --compare."
+    )
+    parser.add_argument(
+        "--logprobs",
+        type=int,
+        default=0,
+        help="Request this many logprobs per token when attaching. A run with a "
+        "verifier cannot serve logprobs, so only the reference run can, and its "
+        "top-N is what grades a divergence as a near tie.",
+    )
+    parser.add_argument(
+        "--logprobs-margin",
+        type=float,
+        default=1.0,
+        help="Nats of probability that make a divergence a near tie in --compare.",
     )
     parser.add_argument(
         "--compare",
@@ -1448,7 +1598,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
     if args.compare:
-        return _compare_files(args.compare)
+        return _compare_files(args.compare, tolerance=args.logprobs_margin)
 
     prompts = _load_prompts(args.prompt_file)
     if args.attach:

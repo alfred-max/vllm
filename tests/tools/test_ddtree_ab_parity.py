@@ -18,6 +18,7 @@ from tools.ddtree_ab_parity import (
     TraceTotals,
     _compare,
     _compare_by_prompt,
+    _divergence_margin,
     _env_prefix,
     _http,
     _load_prompts,
@@ -362,7 +363,7 @@ def test_comparing_runs_with_different_prompt_sets_aligns_by_prompt() -> None:
 
     three = _result("A", ["sky", "palindrome", "primes"], ["x", "y", "z"])
     one = _result("C2", ["primes"], ["z"])
-    problems, notes, shared = _compare_by_prompt(
+    problems, notes, shared, _divergences = _compare_by_prompt(
         three, ["sky", "palindrome", "primes"], one, ["primes"]
     )
 
@@ -375,7 +376,9 @@ def test_comparing_runs_with_disjoint_prompts_shares_nothing() -> None:
     left = _result("A", ["sky"], ["x"])
     right = _result("B", ["primes"], ["x"])
 
-    problems, _notes, shared = _compare_by_prompt(left, ["sky"], right, ["primes"])
+    problems, _notes, shared, _divergences = _compare_by_prompt(
+        left, ["sky"], right, ["primes"]
+    )
 
     assert problems == []
     assert shared == 0
@@ -391,13 +394,52 @@ def test_a_truncated_run_is_a_prefix_match_not_a_divergence() -> None:
     long_run = _result("0", ["Finally, explain how to determine"], ["length"])
     short_run = _result("C2", ["Finally,"], ["length"])
 
-    problems, notes, shared = _compare_by_prompt(
+    problems, notes, shared, _divergences = _compare_by_prompt(
         long_run, ["p"], short_run, ["p"]
     )
 
     assert problems == []
     assert shared == 1
     assert any("prefix" in note for note in notes)
+
+
+def test_a_near_tie_divergence_is_graded_by_the_reference_logprobs() -> None:
+    """A verifier's logits are not bit-identical to a plain decode's.
+
+    Without this number "the tree committed a token greedy would never pick" and
+    "it picked the second choice by 0.1 nats" read the same, and only the first
+    means the tree read the wrong KV.
+    """
+
+    reference = "should return True.\n\nTo solve the problem"
+    candidate = "should return True. The function should not"
+    logprobs = {
+        "tokens": ["should", " return", " True", ".\n\n", "To"],
+        "top_logprobs": [
+            {"should": -0.125},
+            {" return": -0.576},
+            {" True": -0.0},
+            {".\n\n": -0.902, ".": -1.027, ".\n": -1.777},
+            {"To": -1.204, "The": -2.829},
+        ],
+    }
+
+    margin, detail = _divergence_margin(logprobs, reference, candidate)
+
+    assert margin is not None
+    assert 0.1 < margin < 0.2, margin
+    assert "'.'" in detail and "'.\\n\\n'" in detail
+
+
+def test_a_divergence_without_reference_logprobs_is_not_graded() -> None:
+    reference = "abc"
+    candidate = "abd"
+
+    assert _divergence_margin(None, reference, candidate) == (None, "")
+    assert _divergence_margin({"tokens": [], "top_logprobs": []}, "abc", "abd") == (
+        None,
+        "",
+    )
 
 
 class _Ok(BaseHTTPRequestHandler):

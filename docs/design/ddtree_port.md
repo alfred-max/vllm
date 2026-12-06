@@ -542,6 +542,38 @@ This is worth doing separately: if the assumption were wrong, every later step
 (substitute tokens, override positions, mask, compaction) would be built on a
 layout that does not exist.
 
+### Row positions: the rewrite is a delta, not a position
+
+`plan_verify_step` emits `position_overrides` as ``(row, delta)``, and
+`_write_ddtree_rows` adds `delta` to the row's current position. It used to emit
+absolute positions, computed as ``anchor_position + depth`` -- and
+`anchor_position` came from `req_states.num_computed_tokens_np`, which is a
+*scheduling estimate*, not the position of the row being computed. vLLM documents
+that mirror as an upper bound: under speculative decoding it advances by the
+scheduled draft width, while only the accepted tokens actually committed. The
+measured effect: the first decode step after prefill had `anchor_pos=15`
+(correct, nothing had been accepted yet) and the next one had `anchor_pos=20`,
+although only one token had been committed that step -- four positions ahead,
+exactly `num_speculative_tokens`.
+
+Only rows whose depth differs from their row offset are rewritten, so:
+
+* a flat tree rewrites nothing, which is why `B == A` stayed exact and hid the
+  bug;
+* a branched tree rewrites its siblings and their descendants, whose RoPE
+  position was then 4 too large. Wrong enough to flip near ties at exactly the
+  rows a branched tree moves, and invisible to every host-side check, because the
+  plan, the bitsets and the slots were all self-consistent;
+* `k=2` (one sibling) flipped rarely, `k=4` (several) flipped early -- which is
+  how the bug looked like "the tree mask leaks" for three rounds of
+  investigation.
+
+The delta form needs no device-to-host read of the anchor and no trust in the
+mirror: `positions[row] + (depth - offset)` is `anchor + depth` for whatever the
+anchor really is. Regression test:
+`test_position_deltas_do_not_depend_on_the_anchor_position` plans the same tree
+with two different anchors and requires identical overrides.
+
 ### Tree attention (done for flex attention)
 
 The mask seam exists: `FlexAttentionMetadata.logical_mask_mod` is a pluggable
@@ -759,20 +791,36 @@ Two layer sets are kept apart, the same way `initialize_kv_cache` splits
 `target_attn_layer_names`:
 
 * **target layers** take the tree mask, are the ones the argmax is read from, and
-  are the ones the accepted path is committed into. Those are the only layers whose
-  logits decide tokens.
+  are the ones the accepted path must be committed into: their K/V decides the
+  next step's logits.
 * **drafter layers** (the speculator's own attention) keep their causal mask and
-  their own backend, and their KV is not compacted. Their mask only shapes the next
-  proposal, never a committed token, so requiring tree support there would reject
-  every deployment that uses a non-flex backend for the drafter -- which is the
-  normal case, since `--attention-backend` selects the target's backend. The cost
-  is that after a branched accept the drafter's KV still sits at the tree row slots
-  (see the missing drafter-context compaction below): acceptance, not correctness.
+  their own backend. Their mask only shapes the next proposal, never a committed
+  token, so requiring tree support there would reject every deployment that uses a
+  non-flex backend for the drafter -- which is the normal case, since
+  `--attention-backend` selects the target's backend. In the current code their
+  K/V is moved together with the target's, because the copy loop uses the whole
+  cache group (41 layers, measured); see "What the copies actually touch" above.
+  Either way the drafter's context after a branched accept is not the committed
+  path's until the drafter-side compaction is ported: acceptance, not correctness.
 
 `slot_for_position` needs no block-table arithmetic: committed position
 ``anchor + d`` is row offset ``d`` of the same request, so its slot is already in
 the row slot mapping. That keeps the copy plan correct under any block size without
 duplicating the kernel's slot computation.
+
+**What the copies actually touch (measured).** The loop runs over
+`kv_cache_config.kv_cache_groups[group_id].layer_names`, i.e. every layer that
+shares the block table -- on a DSpark checkpoint that is 41 layers: the target's
+36 plus the drafter's 5, confirmed by the one-shot check
+``DDTree copy check: group_layers=41 caches=41 ... all 41 layer(s) hold the moved
+KV``. So the drafter's K/V *is* moved, contrary to the intent recorded above. That
+is a partial compaction and not a correct one: those rows were computed under the
+drafter's causal mask, so their K/V is not what the committed path would have
+produced. Either way the drafter's context is wrong after a branched accept until
+the reference fork's `_compact_ddtree_drafter_context` (recompute the draft K/V and
+the target hidden states along the committed path) is ported; the cost stays in
+acceptance, not correctness. Whether to restrict the copies to the target layers is
+open -- it changes acceptance, so it needs a measurement, not a guess.
 
 The cost of this seam is a host round trip: the per-row argmax and the per-row slot
 mapping have to be copied to the CPU before `build_step_outcome` can run, and that
@@ -819,13 +867,15 @@ cache interleaves other layers' pages between them.
 
 Still missing, and deliberately not guessed at:
 
-- **drafter-side context compaction.** After a branched accept, the drafter's own
-  KV for the committed path still sits at the tree row slots, and DFlash/DSpark
-  position their context anchor from `num_rejected` (row arithmetic that assumes a
-  chain), so neither matches a branch. The reference fork copies both the draft KV
-  and the target's hidden states (`_compact_ddtree_drafter_context`). That costs
-  acceptance on later steps, not correctness: the target verifies its own tree, so
-  a stale drafter context can only propose worse drafts.
+- **drafter-side context compaction.** After a branched accept the drafter's
+  context is not the committed path: its K/V was computed under its causal mask,
+  and DFlash/DSpark position their context anchor from `num_rejected` (row
+  arithmetic that assumes a chain). The reference fork recomputes both the draft
+  K/V and the target's hidden states along the committed path
+  (`_compact_ddtree_drafter_context`). Measured cost so far: a branched run
+  accepts *less* than the chain run at depth (per-position 22/13 vs 29/20), which
+  is consistent with worse proposals. Not correctness: the target verifies its own
+  tree, so a stale drafter context can only propose worse drafts.
 - **scheduler row budget.** A tree is verified only when it exactly fills the
   scheduled draft rows, so `ddtree_budget < num_speculative_tokens` (or a budget
   larger than the topology can reach) currently means chain verification. Widening
@@ -851,15 +901,64 @@ Still missing, and deliberately not guessed at:
   for a flat chain (prefix accepted, identity slots) and for a branch (a node written
   at a later row commits at an earlier slot). All 25 host-side cases pass here with a
   stubbed `torch`.
-- Not run: anything that needs a real `torch` or a GPU -- the flex mask composition,
-  the per-layer slot copy, and every number a live server would produce. This
-  environment has neither torch nor a device, so those paths are reviewed, not
-  measured. `copy_kv_cache_slots_inplace` in particular has no test that executes it.
+- Not run in this checkout: anything that needs a real `torch` or a GPU. The
+  flex mask composition, the per-layer slot copy and every number a live server
+  produces were measured on the deployment box instead; see "Live runs" below.
 
-Known first thing to check on a live server: with `VLLM_DDTREE_VERIFY_TREE=1` and a
-flat tree, the runner's warning "DDTree flat tree disagreement" must never appear,
-and output must match the chain run token for token. Only then is a branched run
-evidence of anything.
+### Live runs (2x A100-class box, Qwen3-8B + DSpark drafter, flex target)
+
+All runs: `VLLM_BATCH_INVARIANT=1`, `--enforce-eager`, `temperature=0`,
+`--attention-backend FLEX_ATTENTION`, three prompts, 256 tokens.
+
+| Run | Result |
+| --- | --- |
+| `A` (`dspark` chain) vs `0` (plain greedy) | identical token for token, 3/3 generations |
+| `B` (flat tree) vs `0` | identical token for token, 3/3 generations |
+| `B` trace | `branched=0 moved=0`, so the flat path really is the chain |
+| `C` (branched tree) 32 tokens | identical to `0`, `moved=7` |
+| `C` 256 tokens | `moved=62`; one generation leaves `0` at a 0.125-nat near tie (`'.'` at -1.027 vs `'.\n\n'` at -0.902) |
+| copy self-check (`DDTree copy check`) | `group_layers=41 caches=41`, all 41 layer(s) hold the moved KV |
+| mask self-check (`tools/ddtree_mask_check.py`) | the ancestor table replays to exactly the expected visibility for slots 1..4; slot 0 keeps the causal base mask |
+| mask on vs off (`VLLM_DDTREE_DIAG_CAUSAL`) | per-row `top1` differs, so the kernel does apply the table |
+
+What those runs established, in the order they were learned:
+
+1. the mask is applied (on/off comparison), the table is right (offline replay)
+   and it reaches the attention layer (`DDTree flex metadata`);
+2. the row layout, the tokens written and the positions read back are what the
+   plan says (`DDTree layout` vs `DDTree applied`);
+3. the KV move is faithful on every layer of the group;
+4. the only remaining difference between a branched run and plain greedy is a
+   0.125-nat near tie in one of three generations.
+
+### Graded acceptance: exact parity, and where it stops applying
+
+`0`, `A` and `B` are the same *kind* of batch: their rows have the same
+visibility, so their attention does the same work per row and vLLM's batch
+invariance makes them agree bit for bit. That is the criterion for them, and they
+meet it.
+
+A branched `C` is not the same kind of batch: siblings share a RoPE position, the
+visible sets have gaps, and the flex block-sparse gather therefore visits a
+different tile set. Its logits are not bit-identical to a plain decode's, so a
+near tie can legitimately flip -- and one did, by 0.125 nats, once in three
+256-token generations. Requiring exact token equality there would demand that a
+verifier reproduce a different kernel's rounding, which no implementation can do.
+
+So the gate is graded, and the harness enforces it:
+
+* same-structure shapes (`0` / `A` / `B`): token-for-token equality, no
+  tolerance;
+* a shape with a different mask or row set (`C`): every divergence must be
+  explainable as a near tie. `--attach --logprobs 5` records the reference's
+  top-5 per token, and `--compare` grades each divergence with
+  `--logprobs-margin` (default 1.0 nat): inside the margin it is reported as a
+  tolerated near tie, outside it the comparison fails.
+
+`tools/ddtree_mask_check.py` stays as the offline half of this: it replays a
+logged bitset table through `ddtree_logical_mask` and prints the visibility matrix
+it produces, so "the mask is wrong" can be settled without a server.
+
 
 
 ### Correction: two stale assertions in the reference fork
