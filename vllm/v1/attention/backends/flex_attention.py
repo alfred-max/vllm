@@ -51,6 +51,32 @@ from vllm.v1.kv_cache_interface import (
 
 logger = init_logger(__name__)
 
+_ddtree_metadata_logged = False
+
+
+def _report_ddtree_metadata(attn_metadata: "FlexAttentionMetadata") -> None:
+    """Log once whether the tree visibility table reached the attention layer.
+
+    The runner checks that the builder's signature accepts the table, which says
+    nothing about whether the table survives into the metadata the kernel uses.
+    This is that half, and without it "the mask is wrong" and "the mask never
+    arrived" look the same from the outside.
+    """
+
+    global _ddtree_metadata_logged
+    if _ddtree_metadata_logged or not envs.VLLM_DDTREE_TRACE:
+        return
+    bits = getattr(attn_metadata, "ddtree_visible_bits", None)
+    counts = getattr(attn_metadata, "ddtree_num_tree_tokens", None)
+    if bits is None and counts is None:
+        return
+    _ddtree_metadata_logged = True
+    logger.info(
+        "DDTree flex metadata: visible_bits=%s num_tree_tokens=%s",
+        None if bits is None else (tuple(bits.shape), str(bits.dtype)),
+        None if counts is None else counts.tolist()[:8],
+    )
+
 torch._dynamo.config.recompile_limit = 16
 create_block_mask_compiled = torch.compile(
     create_block_mask, fullgraph=True, mode="reduce-overhead"
@@ -1473,6 +1499,7 @@ class FlexAttentionImpl(AttentionImpl):
             # return torch.empty_like(query)
 
         num_actual_tokens = attn_metadata.num_actual_tokens
+        _report_ddtree_metadata(attn_metadata)
 
         needs_rebuild_block_mask = False
         if attn_metadata.sliding_window != self.sliding_window:
