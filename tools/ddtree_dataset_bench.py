@@ -75,14 +75,13 @@ def messages_for(item: dict) -> list[dict]:
     """Turn one dataset line into chat messages."""
     turns = item.get("turns")
     if isinstance(turns, list) and turns:
-        messages = []
-        for index, turn in enumerate(turns):
-            if isinstance(turn, dict):
-                messages.append(turn)
-            else:
-                role = "user" if index % 2 == 0 else "assistant"
-                messages.append({"role": role, "content": str(turn)})
-        return messages
+        if all(isinstance(turn, dict) for turn in turns):
+            return turns
+        # MT-Bench `turns` are two *user* questions of one conversation, not a
+        # user/assistant script, so alternating roles would feed the model an
+        # assistant turn it never wrote. This bench is single-shot: ask the first
+        # turn and let the model answer.
+        return [{"role": "user", "content": str(turns[0])}]
     if isinstance(item.get("messages"), list):
         return item["messages"]
     for field in PROMPT_FIELDS:

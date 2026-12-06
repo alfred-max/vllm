@@ -3300,7 +3300,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         source, destination = moved
         by_name = getattr(self, "kv_caches_by_layer", {})
-        present = [name for name in group.layer_names if name in by_name]
+        present = [name for name in layer_names if name in by_name]
         logger.info(
             "DDTree copy check: group=%d target_layers=%d caches=%d source=%d "
             "destination=%d kernel_block=%d",
