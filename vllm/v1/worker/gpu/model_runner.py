@@ -87,7 +87,6 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheGroup,
     MambaSpec,
 )
 from vllm.v1.outputs import (
@@ -3137,7 +3136,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         row_argmax = [int(token) for token in row_top1.tolist()]
         decisions: list[DDTreeStepOutcome] = []
         copies: dict[int, tuple[tuple[int, int], ...]] = {}
+        # Only these layers take the tree mask and commit the accepted path; the
+        # drafter's own layers write their context along the path themselves
+        # (`_dtree` path permutation in the speculator), so copying theirs would
+        # be bandwidth spent to be overwritten.
+        copy_layers: dict[int, list[str]] = {}
         for group_id, layer_names in self._ddtree_attention_groups():
+            copy_layers[group_id] = layer_names
             slot_mapping = slot_mappings_by_layer.get(layer_names[0])
             if slot_mapping is None:
                 raise RuntimeError(
@@ -3241,19 +3246,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if not pairs:
                 continue
             group = self.kv_cache_config.kv_cache_groups[group_id]
-            # `group.layer_names` is every layer sharing this block table, which on
-            # a DSpark checkpoint is the target's layers *and* the drafter's: the
-            # measured group is 41 layers (36 + 5). Moving the drafter's K/V is a
-            # partial compaction -- it was computed under the drafter's causal
-            # mask, so it is not the committed path's K/V -- and the rest of that
-            # gap is the unported drafter-context recomputation (see the design
-            # note). It costs acceptance, not correctness.
+            # Target layers only. `group.layer_names` also holds the drafter's
+            # layers (41 = 36 + 5 on a DSpark checkpoint), and copying those moved
+            # K/V the drafter's causal mask produced -- work the drafter now
+            # overwrites with its own path-ordered context write, so copying them
+            # is pure bandwidth.
+            layer_names = copy_layers.get(group_id, [])
             caches = [
                 cache
-                for name in group.layer_names
+                for name in layer_names
                 if (cache := getattr(self, "kv_caches_by_layer", {}).get(name))
                 is not None
             ]
+            if not caches:
+                continue
             # The cache views were built with the group's kernel block size, and
             # that is the size the slot mapping's block offsets are in.
             kernel_block_sizes = getattr(self, "kernel_block_sizes", None)
@@ -3272,17 +3278,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 if moved:
                     self._ddtree_copy_checked = True
                     self._report_ddtree_copy(
-                        group_id, group, moved[0], kernel_block_size
+                        group_id, layer_names, moved[0], kernel_block_size
                     )
 
     def _report_ddtree_copy(
         self,
         group_id: int,
-        group: KVCacheGroup,
+        layer_names: list[str],
         moved: tuple[int, int],
         kernel_block_size: int,
     ) -> None:
-        """Check one committed KV move against every layer of its group, once.
+        """Check one committed KV move against every copied layer, once.
 
         A branched accept computes a node's K/V in its verifier row and copies it
         to the slot of the position it commits. A layer that is missing from the
@@ -3296,10 +3302,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         by_name = getattr(self, "kv_caches_by_layer", {})
         present = [name for name in group.layer_names if name in by_name]
         logger.info(
-            "DDTree copy check: group=%d group_layers=%d caches=%d source=%d "
+            "DDTree copy check: group=%d target_layers=%d caches=%d source=%d "
             "destination=%d kernel_block=%d",
             group_id,
-            len(group.layer_names),
+            len(layer_names),
             len(present),
             source,
             destination,

@@ -23,8 +23,8 @@ changes (see `pad_permutation`).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 
 @dataclass(frozen=True)
@@ -107,7 +107,7 @@ def path_permutation(
             destination.append(anchor_row + offset)
             if row != anchor_row + offset:
                 moved += 1
-        for offset in range(len(rows), max_slots):
+        for _ in range(len(rows), max_slots):
             # Padding: copy the anchor row onto itself, which moves nothing and
             # keeps every index in range for a graph replay.
             source.append(anchor_row)

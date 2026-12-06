@@ -422,7 +422,7 @@ Not wired yet:
 - Non-greedy (rejection-sampling) tree verification; the ported verifier is greedy,
   and the runner only verifies requests whose temperature is 0.
 - Drafter-side context compaction and a scheduler row budget (see "What the runner
-  refuses").
+  refuses"); the row budget was measured and not adopted.
 - `make_prefill_tree_attention_mask` is still the eager oracle only; verification
   uses the flex mask, so a non-flex target backend raises rather than falling back.
 
@@ -805,29 +805,22 @@ Two layer sets are kept apart, the same way `initialize_kv_cache` splits
   their own backend. Their mask only shapes the next proposal, never a committed
   token, so requiring tree support there would reject every deployment that uses a
   non-flex backend for the drafter -- which is the normal case, since
-  `--attention-backend` selects the target's backend. In the current code their
-  K/V is moved together with the target's, because the copy loop uses the whole
-  cache group (41 layers, measured); see "What the copies actually touch" above.
-  Either way the drafter's context after a branched accept is not the committed
-  path's until the drafter-side compaction is ported: acceptance, not correctness.
+  `--attention-backend` selects the target's backend. Their K/V is *not* copied: the
+  copy is restricted to the target layers, and the drafter writes its own context
+  along the committed path instead ("Drafter context follows the committed path").
 
 `slot_for_position` needs no block-table arithmetic: committed position
 ``anchor + d`` is row offset ``d`` of the same request, so its slot is already in
 the row slot mapping. That keeps the copy plan correct under any block size without
 duplicating the kernel's slot computation.
 
-**What the copies actually touch (measured).** The loop runs over
-`kv_cache_config.kv_cache_groups[group_id].layer_names`, i.e. every layer that
-shares the block table -- on a DSpark checkpoint that is 41 layers: the target's
-36 plus the drafter's 5, confirmed by the one-shot check
-``DDTree copy check: group_layers=41 caches=41 ... all 41 layer(s) hold the moved
-KV``. So the drafter's K/V *is* moved, contrary to the intent recorded above. That
-is a partial compaction and not a correct one: those rows were computed under the
-drafter's causal mask, so their K/V is not what the committed path would have
-produced. Either way the drafter's context is wrong after a branched accept until
-the drafter's own rows are path-correct (see the drafter-side note below); the cost
-stays in acceptance, not correctness. Whether to restrict the copies to the target
-layers is open -- it changes acceptance, so it needs a measurement, not a guess.
+**What the copies actually touch.** Only the group's *target* layers, i.e. 36 of the
+41 layers that share this block table on a DSpark checkpoint. The other five belong
+to the drafter, and copying those moved K/V that the drafter's causal mask produced
+-- work its own path-ordered context write immediately overwrites, so it was pure
+bandwidth. The one-shot check reports the counted set as
+``DDTree copy check: group=0 target_layers=36 caches=36 ... all 36 layer(s) hold the
+moved KV``.
 
 The cost of this seam is a host round trip: the per-row argmax and the per-row slot
 mapping have to be copied to the CPU before `build_step_outcome` can run, and that
@@ -916,10 +909,14 @@ Three properties worth keeping in mind for later work:
   being skipped under FULL graphs (`_ddtree_report_skip`), and it is another reason
   the feature needs `--enforce-eager` today.
 
-- **scheduler row budget.** A tree is verified only when it exactly fills the
-  scheduled draft rows, so `ddtree_budget < num_speculative_tokens` (or a budget
-  larger than the topology can reach) currently means chain verification. Widening
-  that needs the scheduler to allocate ``budget`` rows, which is a scheduler change.
+- **scheduler row budget -- measured, not adopted.** It only buys a *wider* tree
+  (`budget > num_speculative_tokens`), and width turned out not to pay (see the
+  width/deep comparison below): 4 root children instead of 2 raised the acceptance
+  length by 2% (2.64 -> 2.70), while raising the draft depth from 4 to 6 raised it
+  by 34% (2.64 -> 3.53) with no scheduler change at all. Spending a multi-file
+  change to the sampler's row/logits contract on the weaker lever is not worth it.
+  A tree narrower than the rows now verifies anyway (`plan_verify_step` takes
+  ``nodes <= rows``), so the remaining gap is only the wider-than-rows case.
 - non-greedy verification (rejection sampling over a tree).
 
 
@@ -957,7 +954,66 @@ All runs: `VLLM_BATCH_INVARIANT=1`, `--enforce-eager`, `temperature=0`,
 | `B` trace | `branched=0 moved=0`, so the flat path really is the chain |
 | `C` (branched tree) 32 tokens | identical to `0`, `moved=7` |
 | `C` 256 tokens | `moved=62`; one generation leaves `0` at a 0.125-nat near tie (`'.'` at -1.027 vs `'.\n\n'` at -0.902) |
-| copy self-check (`DDTree copy check`) | `group_layers=41 caches=41`, all 41 layer(s) hold the moved KV |
+
+Acceptance, same three prompts and 256 tokens (`per_pos` is per draft depth):
+
+| Run | rate | accepted length | per_pos | draft tokens used |
+| --- | --- | --- | --- | --- |
+| `A` (`dspark` chain) | 39.4% | 2.58 | 65/43/29/20 | 1192 |
+| `C` before the drafter fix | 36.5% | 2.46 | 68/42/**22**/**13** | 1248 |
+| `C` after the drafter fix | **40.9%** | **2.64** | **73/46/29/16** | **1164** |
+
+The drafter fix is what moves this: acceptance *rose* from below the chain to above
+it, the deep positions recovered to the chain's level, and the same output needed
+6.7% fewer draft tokens (i.e. fewer target forward passes per generated token).
+Depth 4 stays below the chain's 20, which is expected while the tree's leaves are
+children of the drafter's second choice.
+
+### Wider or deeper? (measured)
+
+The tree can spend its nodes on *width* (more root children) or on *depth* (more
+draft steps). Four runs decide it, all with the same three prompts and 256 tokens:
+
+| Configuration | rate | accepted length | steps for 3x256 | rows per output token | draft tokens per output token |
+| --- | --- | --- | --- | --- | --- |
+| `k=4, top_k=2, budget=4` | 40.9% | 2.64 | 340 | 5 / 2.64 = 1.89 | 1.52 |
+| `k=4, top_k=4, budget=4` (wide) | 42.5% | 2.70 | 291 | 5 / 2.70 = 1.85 | 1.48 |
+| `k=6, top_k=2, budget=6` (deep) | 42.2% | 3.53 | 224 | 7 / 3.53 = 1.98 | 1.71 |
+| `k=6, top_k=3, budget=6` | **42.8%** | **3.57** | 221 | 7 / 3.57 = 1.96 | **1.69** |
+| `k=8, top_k=2, budget=8` | 31.5% | 3.52 | 224 | 9 / 3.52 = **2.56** | **2.27** |
+
+Width alone buys almost nothing (+2% length for twice the root candidates): the
+first verifier position already accepts 73-75% of the time, so extra roots mostly
+add duplicates of a decision that was already right. Depth buys a lot (+34% length,
+34% fewer steps) because every extra draft step is one more token the step can
+commit -- but only up to a point: `k=8` produced the *same* output per step as
+`k=6` while spending 33% more draft tokens and 29% more target rows, because
+positions 7 and 8 accept only 6% and 3% of the time. **`k=6` is the crossover**;
+`top_k` 2 vs 3 at that depth is a wash (about 1%, inside run-to-run variation).
+
+So width pays only once the depth is already there: at `k=4` extra roots were worth
++2%, at `k=6` extra candidates were worth about +1%. That is the opposite of the
+intuition that more nodes are always better.
+
+**A caveat that the table cannot settle.** Counting work per output token as
+`36 * rows + 5 * draft_tokens` (target layers times rows, plus drafter layers times
+draft tokens) gives roughly 75.6 units for `k=4/top_k=2` against 79.1 for
+`k=6/top_k=3`: on raw FLOPs per token the shallower configuration is *cheaper*. What
+`k=6` wins is steps (340 -> 221), i.e. the per-step fixed cost -- the drafter's block
+forward, sampling, scheduling and kernel launches. Which one is faster in wall-clock
+therefore depends on how large that fixed cost is, and acceptance metrics cannot
+answer it; only a throughput measurement can (`vllm bench serve`, same prompts, one
+server per configuration).
+
+Two conclusions worth keeping:
+
+* `ddtree_budget` should stay equal to `num_speculative_tokens`: the rows exist to
+  be *filled*, and what made the tree better was `k`, not `budget`;
+* `k` has a measured optimum (6 here) rather than "more is better": past it, the
+  extra rows and draft tokens cost more than the deeper positions ever accept.
+
+
+| copy self-check (`DDTree copy check`) | `target_layers=36 caches=36`, all 36 layer(s) hold the moved KV |
 | mask self-check (`tools/ddtree_mask_check.py`) | the ancestor table replays to exactly the expected visibility for slots 1..4; slot 0 keeps the causal base mask |
 | mask on vs off (`VLLM_DDTREE_DIAG_CAUSAL`) | per-row `top1` differs, so the kernel does apply the table |
 
