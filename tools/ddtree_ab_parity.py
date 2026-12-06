@@ -62,6 +62,11 @@ DEFAULT_PROMPTS = (
 # Why a group's run is void rather than failed: tree verification did not happen.
 SKIP_MARKER = "DDTree tree verification inactive"
 MISMATCH_MARKER = "DDTree flat tree disagreement"
+# A group starts only once the GPU's used memory has been this still for this
+# long, so vLLM's memory profiling does not see memory appear or disappear.
+_MEMORY_SETTLE_SECONDS = 5.0
+_MEMORY_SETTLE_MIB = 256
+_MEMORY_SETTLE_TIMEOUT = 120.0
 # `VLLM_DDTREE_TRACE=1` makes the runner log one of these per verified step.
 TRACE_RE = re.compile(
     r"DDTree step: verified=(\d+) decided=(\d+) branched=(\d+) sampled=(\d+) "
@@ -565,6 +570,76 @@ def _complete(
     return choice["text"], str(choice.get("finish_reason"))
 
 
+def _parse_gpu_used_mib(text: str) -> int | None:
+    """Sum `memory.used` (MiB) from `nvidia-smi --format=csv,noheader,nounits`."""
+
+    total = 0
+    found = False
+    for line in text.splitlines():
+        digits = re.sub(r"[^0-9]", "", line)
+        if not digits:
+            continue
+        total += int(digits)
+        found = True
+    return total if found else None
+
+
+def _query_gpu_used_mib(devices: str) -> int | None:
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "-i",
+                devices,
+                "--query-gpu=memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _parse_gpu_used_mib(result.stdout)
+
+
+def _wait_for_stable_gpu_memory(gpus: str | None) -> None:
+    """Wait until the GPU's used memory stops moving, before vLLM profiles it.
+
+    vLLM asserts that free memory does not *increase* while it profiles: it sizes
+    the KV cache from `initial_free - after_free`, so a process releasing memory
+    mid-profile makes that difference too small and the cache too big. A group
+    that starts before the previous server has fully let go of its memory hits
+    exactly that assert, which reads like a memory bug and is not one.
+    """
+
+    if shutil.which("nvidia-smi") is None:
+        return
+    devices = gpus or "0"
+    started = time.time()
+    last: int | None = None
+    stable_since = started
+    while time.time() - started < _MEMORY_SETTLE_TIMEOUT:
+        used = _query_gpu_used_mib(devices)
+        now = time.time()
+        if used is None:
+            return
+        if last is None or abs(used - last) > _MEMORY_SETTLE_MIB:
+            last = used
+            stable_since = now
+        elif now - stable_since >= _MEMORY_SETTLE_SECONDS:
+            waited = now - started
+            if waited > 2.0:
+                print(f"  GPU {devices} memory settled after {waited:.0f}s")
+            return
+        time.sleep(1.0)
+    print(
+        f"  warning: GPU {devices} memory kept changing for "
+        f"{_MEMORY_SETTLE_TIMEOUT:.0f}s; vLLM may fail its memory profiling"
+    )
+
+
 def _env_prefix(
     group: Group, gpus: str | None, batch_invariant: bool = True
 ) -> dict[str, str]:
@@ -631,6 +706,7 @@ def _run_group(
     after: SpecMetrics | None = None
     texts: list[str] = []
     finish_reasons: list[str] = []
+    _wait_for_stable_gpu_memory(args.gpu)
     with log_path.open("w") as log_file:
         process = subprocess.Popen(
             command,
@@ -789,13 +865,250 @@ def _format_trace(trace: TraceTotals) -> str:
     )
 
 
+def _trace_problems(trace: TraceTotals, expect: str) -> list[str]:
+    """What an attached run's trace must show for the run to count as valid."""
+
+    if expect == "none":
+        if trace.steps:
+            return [f"{trace.steps} DDTree step(s) logged but no tree was expected"]
+        return []
+    if not trace.steps:
+        return ["no DDTree step in the log: tree verification did not run"]
+    if expect == "flat":
+        if trace.branched_steps:
+            return [f"{trace.branched_steps} branched step(s) in a flat run"]
+        return []
+    problems = []
+    if not trace.branched_steps:
+        problems.append("no branched step: the tree never branched")
+    if not trace.moved:
+        problems.append("no accepted-path KV move: nothing was committed")
+    return problems
+
+
+def _run_attached(args: argparse.Namespace, prompts: list[str]) -> int:
+    """Send the prompts to a server that is already running, and record them.
+
+    This is the manual workflow: the operator keeps the GPU, starts one server at
+    a time, and this saves each run so `--compare` can diff them afterwards.
+    """
+
+    base_url = args.attach.rstrip("/")
+    print(f"\n=== {args.label}: attached to {base_url}")
+    before = _fetch_spec_metrics(base_url)
+    if before is None:
+        print("  warning: no spec-decode counters in /metrics; acceptance is unknown")
+    texts: list[str] = []
+    finish_reasons: list[str] = []
+    for _trial in range(args.trials):
+        for index, prompt in enumerate(prompts):
+            text, reason = _complete(
+                base_url,
+                args.served_model_name,
+                prompt,
+                max_tokens=args.max_tokens,
+                ignore_eos=args.ignore_eos,
+                timeout=args.request_timeout,
+            )
+            texts.append(text)
+            finish_reasons.append(reason)
+            print(
+                f"    [{len(texts):2d}/{len(prompts) * args.trials}] "
+                f"prompt {index} -> {len(text)} char(s), {reason}"
+            )
+    after = _fetch_spec_metrics(base_url)
+    metrics = after.delta(before) if before is not None and after is not None else None
+
+    log_path = Path(args.server_log) if args.server_log else Path("<attached>")
+    trace = _parse_trace(_read_log(log_path)) if args.server_log else TraceTotals()
+    problems = _trace_problems(trace, args.trace_expect) if args.trace_expect else []
+    result = GroupResult(
+        group=Group(args.label, "attached"),
+        texts=texts,
+        finish_reasons=finish_reasons,
+        metrics=metrics,
+        trace=trace,
+        log_path=log_path,
+        problems=problems,
+        warnings=[],
+    )
+
+    print(f"\n  {_format_metrics(metrics)}")
+    if trace.steps:
+        print(f"  trace: {_format_trace(trace)}")
+    for problem in problems:
+        print(f"  INVALID: {problem}")
+    if args.out:
+        _write_result(args, prompts, result)
+        print(f"  saved: {args.out} ({len(texts)} generation(s))")
+    return 0 if not problems else 2
+
+
+def _result_payload(
+    args: argparse.Namespace, prompts: list[str], result: GroupResult
+) -> dict:
+    """The saved form of one run: what `--compare` needs and nothing else."""
+
+    metrics = result.metrics
+    return {
+        "label": result.group.name,
+        "served_model_name": args.served_model_name,
+        "prompts": prompts,
+        "max_tokens": args.max_tokens,
+        "trials": args.trials,
+        "trace_expect": args.trace_expect,
+        "texts": result.texts,
+        "finish_reasons": result.finish_reasons,
+        "trace": {
+            "steps": result.trace.steps,
+            "branched_steps": result.trace.branched_steps,
+            "copies": result.trace.copies,
+            "moved": result.trace.moved,
+        },
+        "metrics": None
+        if metrics is None
+        else {
+            "drafts": metrics.drafts,
+            "draft_tokens": metrics.draft_tokens,
+            "accepted": metrics.accepted,
+            "accepted_per_pos": {
+                str(key): value for key, value in metrics.accepted_per_pos.items()
+            },
+        },
+    }
+
+
+def _payload_result(payload: dict, label: str = "run") -> GroupResult:
+    raw_metrics = payload.get("metrics")
+    metrics = None
+    if raw_metrics is not None:
+        metrics = SpecMetrics(
+            drafts=int(raw_metrics.get("drafts", 0)),
+            draft_tokens=int(raw_metrics.get("draft_tokens", 0)),
+            accepted=int(raw_metrics.get("accepted", 0)),
+            accepted_per_pos={
+                int(key): int(value)
+                for key, value in (raw_metrics.get("accepted_per_pos") or {}).items()
+            },
+        )
+    trace_fields = ("steps", "branched_steps", "samples", "rejected", "copies", "moved")
+    trace = TraceTotals(
+        **{
+            key: int(value)
+            for key, value in (payload.get("trace") or {}).items()
+            if key in trace_fields
+        }
+    )
+    return GroupResult(
+        group=Group(str(payload.get("label") or label), "attached"),
+        texts=list(payload.get("texts") or []),
+        finish_reasons=list(payload.get("finish_reasons") or []),
+        metrics=metrics,
+        trace=trace,
+        log_path=Path("<saved>"),
+        problems=[],
+        warnings=[],
+    )
+
+
+def _write_result(
+    args: argparse.Namespace, prompts: list[str], result: GroupResult
+) -> None:
+    path = Path(args.out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_result_payload(args, prompts, result), indent=2) + "\n")
+
+
+def _read_result(path: Path) -> tuple[GroupResult, dict]:
+    payload = json.loads(path.read_text())
+    return _payload_result(payload, label=path.stem), payload
+    return result, payload
+
+
+def _compare_files(paths: list[str]) -> int:
+    """Diff saved runs; the first file is the reference."""
+
+    loaded = [_read_result(Path(path)) for path in paths]
+    baseline, baseline_payload = loaded[0]
+    prompts = list(baseline_payload.get("prompts") or [""] * len(baseline.texts))
+
+    print("\n=== summary")
+    for path, (result, _payload) in zip(paths, loaded):
+        print(f"  {result.group.name:8s} {_format_metrics(result.metrics)}")
+        if result.trace.steps:
+            print(f"           trace: {_format_trace(result.trace)}")
+
+    invalid = False
+    for path, (_result, payload) in zip(paths[1:], loaded[1:]):
+        for key in ("max_tokens", "trials", "served_model_name"):
+            if payload.get(key) != baseline_payload.get(key):
+                print(
+                    f"  INVALID: {path} has {key}={payload.get(key)!r} but "
+                    f"{paths[0]} has {baseline_payload.get(key)!r}"
+                )
+                invalid = True
+
+    failures = 0
+    for path, (result, _payload) in zip(paths[1:], loaded[1:]):
+        problems = _compare(baseline, result, prompts)
+        if not problems:
+            print(f"\n  {result.group.name} == {baseline.group.name}, token for token")
+            continue
+        failures += 1
+        print(
+            f"\n=== {result.group.name} vs {baseline.group.name}: "
+            f"{len(problems)} problem(s)"
+        )
+        for problem in problems:
+            print(f"  - {problem}")
+    if invalid:
+        return 2
+    if failures:
+        return 1
+    names = " == ".join(result.group.name for result, _ in loaded)
+    print(f"\n  parity: {names}, token for token ({len(baseline.texts)} generation(s))")
+    return 0
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="A/B/C parity and acceptance gate for DDTree.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--model", required=True, help="Target model path or id.")
-    parser.add_argument("--draft", required=True, help="Draft model path or id.")
+    parser.add_argument(
+        "--model", help="Target model path or id. Not needed with --attach/--compare."
+    )
+    parser.add_argument(
+        "--draft", help="Draft model path or id. Not needed with --attach/--compare."
+    )
+    parser.add_argument(
+        "--attach",
+        metavar="URL",
+        help="Do not start a server: send the prompts to this running one and "
+        "record the result with --out. Use it when you keep the GPU yourself.",
+    )
+    parser.add_argument(
+        "--label", default="run", help="Name for the attached run (its file label)."
+    )
+    parser.add_argument(
+        "--server-log",
+        help="The attached server's log, so the DDTree trace can be checked.",
+    )
+    parser.add_argument(
+        "--trace-expect",
+        choices=("none", "flat", "branched"),
+        default=None,
+        help="What the attached run's trace must show, as --diag groups do.",
+    )
+    parser.add_argument(
+        "--out", help="Where to save the attached run (JSON) for --compare."
+    )
+    parser.add_argument(
+        "--compare",
+        nargs="+",
+        metavar="FILE",
+        help="Compare saved runs token for token; the first is the reference.",
+    )
     parser.add_argument(
         "--prompt-file",
         help="JSON list or one prompt per line. Defaults to three built-ins.",
@@ -902,6 +1215,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             f"--gpu must be comma-separated GPU indices, e.g. 1 or 0,1; got "
             f"{args.gpu!r}"
         )
+    if args.compare is None and args.attach is None:
+        missing = [
+            flag
+            for flag, value in (("--model", args.model), ("--draft", args.draft))
+            if not value
+        ]
+        if missing:
+            parser.error(f"{' and '.join(missing)} required unless --attach/--compare")
     return args
 
 
@@ -974,7 +1295,19 @@ def _load_prompts(path: str | None) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+
+    if args.compare:
+        return _compare_files(args.compare)
+
     prompts = _load_prompts(args.prompt_file)
+    if args.attach:
+        try:
+            return _run_attached(args, prompts)
+        except (RuntimeError, OSError, urllib.error.URLError) as exc:
+            print(f"\nINFRASTRUCTURE FAILURE: {exc}", file=sys.stderr)
+            print(f"  attached to: {args.attach}", file=sys.stderr)
+            return 3
+
     groups = build_groups(
         include_baseline=not args.no_baseline, include_diag=args.diag
     )

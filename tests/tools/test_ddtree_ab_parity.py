@@ -20,9 +20,14 @@ from tools.ddtree_ab_parity import (
     _env_prefix,
     _http,
     _load_prompts,
+    _parse_args,
+    _parse_gpu_used_mib,
     _parse_spec_metrics,
     _parse_trace,
+    _payload_result,
+    _result_payload,
     _spec_config,
+    _trace_problems,
     build_groups,
 )
 
@@ -267,6 +272,69 @@ def test_batch_invariance_is_on_by_default() -> None:
     assert "VLLM_BATCH_INVARIANT" not in _env_prefix(
         flat, None, batch_invariant=False
     )
+
+
+def test_gpu_used_memory_sums_the_selected_devices() -> None:
+    """The settle check is only as good as this number.
+
+    `nvidia-smi -i 2,3 --query-gpu=memory.used --format=csv,noheader,nounits`
+    prints one bare number per device.
+    """
+
+    assert _parse_gpu_used_mib("1024\n") == 1024
+    assert _parse_gpu_used_mib("1024\n2048\n") == 3072
+    # Unreadable output means "no measurement", not "zero bytes in use".
+    assert _parse_gpu_used_mib("") is None
+    assert _parse_gpu_used_mib("N/A\n") is None
+
+
+def test_saved_run_round_trips_through_json() -> None:
+    """A file written by one shell must say the same thing when compared later.
+
+    The manual workflow saves each run and compares them in a separate command,
+    so losing the trace or the per-position counts would silently weaken the
+    verdict.
+    """
+
+    args = _parse_args(["--attach", "http://x", "--label", "C", "--out", "c.json"])
+    result = GroupResult(
+        group=Group("C", "attached"),
+        texts=["abc"],
+        finish_reasons=["length"],
+        metrics=SpecMetrics(
+            drafts=4, draft_tokens=16, accepted=5, accepted_per_pos={0: 4, 1: 1}
+        ),
+        trace=TraceTotals(steps=3, branched_steps=2, copies=6, moved=1),
+        log_path=Path("<attached>"),
+        problems=[],
+        warnings=[],
+    )
+
+    payload = json.loads(json.dumps(_result_payload(args, ["p"], result)))
+    back = _payload_result(payload)
+
+    assert back.texts == ["abc"]
+    assert back.finish_reasons == ["length"]
+    assert back.trace.steps == 3 and back.trace.branched_steps == 2
+    assert back.metrics is not None
+    assert back.metrics.accepted_per_pos == {0: 4, 1: 1}
+    assert payload["max_tokens"] == args.max_tokens
+
+
+def test_trace_expectations_catch_a_run_that_did_not_do_its_job() -> None:
+    flat = TraceTotals(steps=5, branched_steps=0, copies=10, moved=0)
+    branched = TraceTotals(steps=5, branched_steps=2, copies=10, moved=2)
+    plain = TraceTotals()
+
+    assert _trace_problems(plain, "none") == []
+    assert _trace_problems(flat, "flat") == []
+    assert _trace_problems(branched, "branched") == []
+    # A flat run that never verified a tree, and a branched run that never
+    # branched, both prove nothing about the code under test.
+    assert _trace_problems(plain, "flat")
+    assert _trace_problems(flat, "branched")
+    assert _trace_problems(branched, "flat")
+    assert _trace_problems(branched, "none")
 
 
 class _Ok(BaseHTTPRequestHandler):
