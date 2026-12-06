@@ -337,6 +337,23 @@ def test_trace_expectations_catch_a_run_that_did_not_do_its_job() -> None:
     assert _trace_problems(branched, "none")
 
 
+def test_no_trace_says_which_of_three_causes_it_was() -> None:
+    """A missing trace means the run proves nothing, and why matters.
+
+    B equals A trivially when the tree path is off, so "no DDTree step" must send
+    the operator to the right fix instead of reading as a memory or port problem.
+    """
+
+    none = TraceTotals()
+    skip = "INFO DDTree tree verification inactive: cudagraph mode FULL."
+    assert "VLLM_DDTREE_VERIFY_TREE" in _trace_problems(none, "flat", skip)[0]
+    assert "--server-log" in _trace_problems(none, "flat", "")[0]
+    plain = "INFO Started server process [123]\nINFO Application startup complete."
+    assert "VLLM_DDTREE" in _trace_problems(none, "flat", plain)[0]
+    other = "INFO DDTree attn metadata built"
+    assert "VLLM_DDTREE_TRACE" in _trace_problems(none, "flat", other)[0]
+
+
 class _Ok(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         body = b'{"data": []}'

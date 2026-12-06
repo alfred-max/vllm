@@ -865,15 +865,40 @@ def _format_trace(trace: TraceTotals) -> str:
     )
 
 
-def _trace_problems(trace: TraceTotals, expect: str) -> list[str]:
-    """What an attached run's trace must show for the run to count as valid."""
+def _trace_problems(
+    trace: TraceTotals, expect: str, log_text: str = ""
+) -> list[str]:
+    """What an attached run's trace must show for the run to count as valid.
+
+    `log_text` only sharpens the diagnosis when there is no trace: "no DDTree
+    step" has three very different causes (trace off, verification off, wrong
+    file) and the log says which.
+    """
 
     if expect == "none":
         if trace.steps:
             return [f"{trace.steps} DDTree step(s) logged but no tree was expected"]
         return []
     if not trace.steps:
-        return ["no DDTree step in the log: tree verification did not run"]
+        if SKIP_MARKER in log_text:
+            return [
+                "the server ran without VLLM_DDTREE_VERIFY_TREE=1: tree "
+                "verification was inactive, so this run proves nothing"
+            ]
+        if not log_text:
+            return [
+                "no DDTree step in the log: is --server-log the file this server "
+                "wrote?"
+            ]
+        if "DDTree" not in log_text:
+            return [
+                "the log has no DDTree output at all: the server probably started "
+                "without VLLM_DDTREE_VERIFY_TREE=1 and VLLM_DDTREE_TRACE=1"
+            ]
+        return [
+            "no DDTree step in the log: the server needs VLLM_DDTREE_TRACE=1 "
+            "(verification may still have run)"
+        ]
     if expect == "flat":
         if trace.branched_steps:
             return [f"{trace.branched_steps} branched step(s) in a flat run"]
@@ -920,8 +945,21 @@ def _run_attached(args: argparse.Namespace, prompts: list[str]) -> int:
     metrics = after.delta(before) if before is not None and after is not None else None
 
     log_path = Path(args.server_log) if args.server_log else Path("<attached>")
-    trace = _parse_trace(_read_log(log_path)) if args.server_log else TraceTotals()
-    problems = _trace_problems(trace, args.trace_expect) if args.trace_expect else []
+    trace = TraceTotals()
+    problems: list[str] = []
+    log_text = ""
+    if args.server_log:
+        try:
+            log_text = log_path.read_text(errors="replace")
+        except OSError as exc:
+            problems = [
+                f"cannot read {log_path} ({exc.strerror}); is this the file the "
+                "server wrote?"
+            ]
+        else:
+            trace = _parse_trace(log_text)
+            if args.trace_expect:
+                problems = _trace_problems(trace, args.trace_expect, log_text)
     result = GroupResult(
         group=Group(args.label, "attached"),
         texts=texts,

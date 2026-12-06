@@ -211,6 +211,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Cap on `DDTree committed:` lines per worker, so a long trace run stays readable.
+_DDTREE_TRACE_TOKEN_LIMIT = 600
+
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -345,6 +348,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # an explicit opt-in rather than a side effect of the method name.
         self._ddtree_verify_tree = envs.VLLM_DDTREE_VERIFY_TREE
         self._ddtree_trace = envs.VLLM_DDTREE_TRACE
+        self._ddtree_trace_steps = 0
+        self._ddtree_trace_tokens = 0
         # Diagnostics that are wrong by construction; see `envs.py`.
         self._ddtree_diag_causal = envs.VLLM_DDTREE_DIAG_CAUSAL
         self._ddtree_diag_no_compact = envs.VLLM_DDTREE_DIAG_NO_COMPACT
@@ -3242,6 +3247,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
 
         first_pairs = next(iter(copies.values()), ())
+        self._ddtree_trace_steps += 1
         logger.info(
             "DDTree step: verified=%d decided=%d branched=%d sampled=%d "
             "rejected=%d groups=%d copies=%d moved=%d",
@@ -3253,6 +3259,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             len(copies),
             len(first_pairs),
             sum(1 for source, target in first_pairs if source != target),
+        )
+        if not decided or not step.branched:
+            return
+        if self._ddtree_trace_tokens >= _DDTREE_TRACE_TOKEN_LIMIT:
+            return
+        self._ddtree_trace_tokens += 1
+        index = decided[0]
+        tokens = list(outcome.accepted_token_ids[index])
+        if outcome.bonus_token_ids[index] >= 0:
+            tokens.append(outcome.bonus_token_ids[index])
+        logger.info(
+            "DDTree committed: step=%d req=%s accepted=%d committed=%s",
+            self._ddtree_trace_steps,
+            step.req_ids[index],
+            len(outcome.accepted_token_ids[index]),
+            ",".join(str(token) for token in tokens),
         )
 
     def _check_ddtree_flat_outcome(
