@@ -28,9 +28,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
+
+# The offline `LLM` path honours `VLLM_ENABLE_V1_MULTIPROCESSING` too, and when it
+# is on (the default) the engine core runs in a child process: the CUDA work then
+# belongs to a pid the profiler is not watching, which produces a report with no
+# kernels in it. Building the engine in this process is only allowed without
+# asyncio, which is exactly the offline path, so force it here. Must happen before
+# vllm reads its env.
+if "--engine-multiprocess" not in sys.argv:
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.ddtree_dataset_bench import (  # noqa: E402
@@ -114,9 +124,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Send all prompts in one call instead of one call per prompt.",
     )
+    parser.add_argument(
+        "--engine-multiprocess",
+        action="store_true",
+        help="Keep the engine core in a child process (profile only with "
+        "`nsys --trace-fork-before-exec=true`; otherwise the report is empty).",
+    )
     args = parser.parse_args(argv)
 
-    from vllm import LLM, SamplingParams
+    from vllm import LLM, SamplingParams, envs
+
+    print(
+        "engine core: "
+        + ("child process" if envs.VLLM_ENABLE_V1_MULTIPROCESSING else "this process")
+    )
 
     speculative_config = json.loads(args.spec_config) if args.spec_config else None
     if isinstance(speculative_config, dict) and args.draft_model:
@@ -184,6 +205,12 @@ def main(argv: list[str] | None = None) -> int:
     counters = _spec_counters(llm)
     if counters:
         print("spec counters:", json.dumps(counters, indent=2, sort_keys=True))
+    if args.engine_multiprocess:
+        print(
+            "note: the engine ran in a child process; a profiled report from this "
+            "run only holds this process. Drop --engine-multiprocess to profile "
+            "the kernels."
+        )
     return 0
 
 
