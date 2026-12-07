@@ -207,13 +207,15 @@ def _run_units(args, units: list[dict]) -> tuple[list[dict], float]:
 def _spec_delta(before: SpecMetrics | None, after: SpecMetrics | None):
     if before is None or after is None:
         return None
+    window = after.delta(before)
     return {
-        "drafts": after.drafts - before.drafts,
-        "draft_tokens": after.draft_tokens - before.draft_tokens,
-        "accepted": after.accepted - before.accepted,
-        "accept_rate": (after.acceptance_rate or 0.0),
-        "accept_len": (after.acceptance_length or 0.0),
-        "per_position": after.per_position_rates(),
+        "drafts": window.drafts,
+        "draft_tokens": window.draft_tokens,
+        "accepted": window.accepted,
+        # `acceptance_rate` and `per_position_rates` are already percentages.
+        "accept_rate": window.acceptance_rate,
+        "accept_len": window.acceptance_length,
+        "per_position": window.per_position_rates(),
     }
 
 
@@ -282,7 +284,7 @@ def bench(args) -> int:
         per_position = "/".join(f"{value:.0f}" for value in stats["per_position"])
         print(
             f"  spec: accept_len={stats['accept_len']:.2f} "
-            f"accept_rate={100 * stats['accept_rate']:.1f}% "
+            f"accept_rate={stats['accept_rate']:.1f}% "
             f"per_pos={per_position or '-'}"
         )
 
@@ -314,6 +316,17 @@ def compare(paths: list[str]) -> int:
     print(header)
     for path, data in loaded:
         stats = data.get("spec_stats") or {}
+        # Recompute from the raw counters when they are stored: runs saved before
+        # `accept_rate` was fixed carry a value multiplied by 100.
+        accepted = stats.get("accepted")
+        drafts = stats.get("drafts")
+        draft_tokens = stats.get("draft_tokens")
+        if accepted is not None and drafts and draft_tokens:
+            accept_len = 1.0 + accepted / drafts
+            accept_rate = 100.0 * accepted / draft_tokens
+        else:
+            accept_len = stats.get("accept_len", 0) or 0
+            accept_rate = stats.get("accept_rate", 0) or 0
         per_position = "/".join(
             f"{value:.0f}" for value in stats.get("per_position") or []
         )
@@ -321,8 +334,8 @@ def compare(paths: list[str]) -> int:
             f"  {str(data.get('tag', Path(path).stem)):16s} "
             f"{data.get('throughput_tok_s', 0):8.2f} "
             f"{data.get('total_tok_s', 0):8.2f} "
-            f"{stats.get('accept_len', 0):6.2f} "
-            f"{100 * stats.get('accept_rate', 0):6.1f}%  {per_position or '-'}"
+            f"{accept_len:6.2f} "
+            f"{accept_rate:6.1f}%  {per_position or '-'}"
         )
     return 0
 

@@ -1012,6 +1012,33 @@ Two conclusions worth keeping:
 * `k` has a measured optimum (6 here) rather than "more is better": past it, the
   extra rows and draft tokens cost more than the deeper positions ever accept.
 
+### DDTree against plain DFlash, on MT-Bench (measured)
+
+The prompt set above is three fixed prompts. MT-Bench
+(`program/DeepSpec/eval_datasets/mt-bench.jsonl`, first 20 turns, one turn per
+request, chat template, 256 tokens, `temperature=0`) is the harder, more
+representative workload, and there the tree is worth more than on the fixed
+prompts. Both runs use `k=6`, so the only difference is chain versus tree:
+
+| Run | accept length | accept rate | output tok/s | total tok/s | per position |
+| --- | --- | --- | --- | --- | --- |
+| `dspark` chain | 2.26 | 21.0% | 41.60 | 51.17 | 64/34/16/7/3/2 |
+| `dspark_ddtree` tree | **2.60** | **26.7%** | **42.62** | 52.42 | **80/47/20/8/3/2** |
+
+Three things this says:
+
+* the tree improves *every* draft position, not just the shallow ones, so the
+  gain is not a prize for the easy part of the chain;
+* MT-Bench accepts far less than the fixed prompts (2.26 versus 3.53 for the same
+  chain), which is why a "low" acceptance rate is a property of the workload
+  more than of the implementation -- open-ended writing is hard to draft;
+* accept length rises 15% but throughput only 2.5%, because a 20 x 256 run at
+  concurrency 1 spends most of its wall clock in prefill and per-step overhead.
+  A longer-output or higher-concurrency run is the honest way to price the
+  throughput; the acceptance numbers above are already the honest way to price
+  the draft quality.
+
+
 
 | copy self-check (`DDTree copy check`) | `target_layers=36 caches=36`, all 36 layer(s) hold the moved KV |
 | mask self-check (`tools/ddtree_mask_check.py`) | the ancestor table replays to exactly the expected visibility for slots 1..4; slot 0 keeps the causal base mask |
@@ -1080,4 +1107,56 @@ original assertions describe.
 Useful convention confirmed while doing this: for a non-root node, the tree
 index, the verifier row, and the compact logit row are all the *same* number.
 Only the root differs (tree 0, verifier `-1`, compact 0).
+
+## Next
+
+Ordered by value per unit of work. The first item is the only one that is a
+measurement rather than a feature; the other three are features, and each needs a
+GPU run to land because none of them can be validated from the host.
+
+### 1. Price the throughput on a decode-dominated run
+
+The measured gain so far is acceptance: +15% accepted length on MT-Bench against
+plain DFlash, with throughput up only 2.5% because a 20 x 256 run at concurrency 1
+spends most of its wall clock in prefill. Re-run with long outputs (for example
+`--max-tokens 1024`, 8 prompts) and, separately, at higher concurrency
+(`--concurrency 8`), and record `output tok/s` for the chain and the tree at the
+same `k`. Those two runs decide the number this work should be judged on, and the
+concurrent one also shows how much the extra verifier rows cost once the batch is
+full -- the effect that decides a production default.
+
+### 2. FULL CUDA graph decode
+
+Tree verification is skipped under FULL graphs (`_report_ddtree_skip`), so the
+feature needs `--enforce-eager` or piecewise capture today. A FULL graph bakes the
+attn metadata at capture, and a tree's `BlockMask` changes per step, so this needs
+device-side acceptance (which rows were accepted is currently a host decision in
+`build_step_outcome`) plus a mask the graph can rebuild without a host round trip.
+The reward is the usual one: removes the eager overhead from every non-branched
+step, which is the majority of steps.
+
+### 3. Non-greedy verification
+
+`temperature > 0` requests fall back to chain verification: the ported verifier is
+greedy, and rejection sampling over a tree needs the per-node target distribution
+instead of its argmax, plus a residual resampling step that respects the tree's
+ancestor structure. Until then, tree verification is a `temperature == 0` feature
+and the runner refuses (and logs) anything else.
+
+### 4. Drafter quality at depth, not tree shape
+
+The tree's own limits are now measured: depth 3-4 accepts about 20%/8% on MT-Bench
+and `k=8` adds rows without adding accepted tokens. Tree shape has been spent
+(§ "Wider or deeper?"); the remaining lever is the proposals themselves -- a better
+drafter checkpoint, or feeding it the target's accepted features more faithfully.
+This is the only item here whose payoff is unknown in advance, so it should start
+with a measurement of where proposals diverge from the target's own choice.
+
+### Not on the list
+
+* a scheduler row budget for `ddtree_budget > num_speculative_tokens`: measured and
+  not adopted (width bought +2%, depth bought +34%);
+* micro-batching, pipeline and context parallelism, batch-sharded sampling: out of
+  scope for this port and refused with a log line.
+
 
