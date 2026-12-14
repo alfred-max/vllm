@@ -364,6 +364,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Diagnostics that are wrong by construction; see `envs.py`.
         self._ddtree_diag_causal = envs.VLLM_DDTREE_DIAG_CAUSAL
         self._ddtree_diag_no_compact = envs.VLLM_DDTREE_DIAG_NO_COMPACT
+        self._ddtree_diag_pos = envs.VLLM_DDTREE_DIAG_POS
+        self._ddtree_pos_reports = 0
         self._ddtree_attn_metadata = None
         # This step's verification plan, its per-row target argmax, and the
         # one-shot logs. All reset per step.
@@ -2838,6 +2840,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not step.any_verified:
             self._report_ddtree_skip("no tree matched the draft rows it would verify")
             return
+        if self._ddtree_diag_pos:
+            self._report_ddtree_pos_check(input_batch, step, num_reqs)
         if step.branched:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 # A full graph replays the BlockMask built when it was captured,
@@ -3453,6 +3457,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             shape or "-",
             top1 or "-",
         )
+
+    def _report_ddtree_pos_check(
+        self, input_batch: InputBatch, step: "DDTreeVerifyStep", num_reqs: int
+    ) -> None:
+        """Compare the three sources a tree row's position can come from.
+
+        The host counter mirror, the device counter and the anchor row's own
+        position in the batch should agree: the position kernel derives every row
+        from the same count. When the mirror has been advanced ahead of the rows
+        this step computes, it does not agree with the other two, and any code
+        that rebuilds an absolute position from it is off by that gap. Reading the
+        device counter here costs a synchronisation, which is why this is a
+        diagnostic and not part of the normal path.
+        """
+
+        if self._ddtree_pos_reports >= _DDTREE_TRACE_LAYOUT_LIMIT:
+            return
+        for request in range(num_reqs):
+            anchor_row = step.anchor_rows[request]
+            if step.payloads[request] is None:
+                continue
+            req_state_index = int(input_batch.idx_mapping_np[request])
+            host = int(self.req_states.num_computed_tokens_np[req_state_index])
+            device = int(
+                self.req_states.num_computed_tokens.gpu[req_state_index].item()
+            )
+            row_position = int(input_batch.positions[anchor_row].item())
+            self._ddtree_pos_reports += 1
+            logger.info(
+                "DDTree pos check: req=%s host=%d device=%d anchor_row_pos=%d "
+                "host-device=%+d host-row=%+d",
+                step.req_ids[request],
+                host,
+                device,
+                row_position,
+                host - device,
+                host - row_position,
+            )
+            return
 
     def _report_ddtree_layout(
         self, step: "DDTreeVerifyStep", index: int, row_argmax: list[int]
