@@ -3478,6 +3478,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             anchor_row = step.anchor_rows[request]
             if step.payloads[request] is None:
                 continue
+            if step.req_ids[request].startswith("_"):
+                # Warmup and profile requests advance their counters without ever
+                # being corrected, so their numbers say nothing about a real step.
+                continue
             req_state_index = int(input_batch.idx_mapping_np[request])
             host = int(self.req_states.num_computed_tokens_np[req_state_index])
             device = int(
@@ -3496,6 +3500,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 host - row_position,
             )
             return
+        if any(not req_id.startswith("_") for req_id in step.req_ids[:num_reqs]):
+            self._ddtree_pos_reports += 1
+            logger.info(
+                "DDTree pos check: no tree payload in this step (%d request(s) in "
+                "the batch, %d adopted)",
+                num_reqs,
+                len(self._ddtree_active),
+            )
 
     def _report_ddtree_layout(
         self, step: "DDTreeVerifyStep", index: int, row_argmax: list[int]
